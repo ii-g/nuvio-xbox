@@ -271,7 +271,11 @@ namespace Nuvio.Diagnostics
             }
         }
 
-        /// <summary>Scheme, host and the start of the path only, so links with tokens don't end up in the log.</summary>
+        /// <summary>Scheme, host and path shape only, so links with
+        /// tokens don't end up in the log. Path segments may carry
+        /// tokens (even a truncated prefix leaks their start), so
+        /// only a whitelisted route segment and the file extension
+        /// are kept; userinfo is dropped with the authority.</summary>
         public static string DescribeUrl(string url)
         {
             Uri uri;
@@ -279,8 +283,39 @@ namespace Nuvio.Diagnostics
             {
                 return "(invalid url)";
             }
-            var path = uri.AbsolutePath.Length > 24 ? uri.AbsolutePath.Substring(0, 24) + "..." : uri.AbsolutePath;
-            return uri.Scheme + "://" + uri.Authority + path;
+            var segments = uri.AbsolutePath.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+            var shape = "/...";
+            if (segments.Length > 0)
+            {
+                var first = segments[0].ToLowerInvariant();
+                if (first == "play" || first == "direct" || first == "stream" ||
+                    first == "video" || first == "movie" || first == "download" ||
+                    first == "api" || first == "hls" || first == "dash")
+                {
+                    shape = "/" + first + "/...";
+                }
+                var last = segments[segments.Length - 1].ToLowerInvariant();
+                if (last == "manifest.json")
+                {
+                    shape += " manifest.json";
+                }
+                else
+                {
+                    var dot = last.LastIndexOf('.');
+                    if (dot > 0 && dot < last.Length - 1 && last.Length - dot <= 6)
+                    {
+                        var ext = last.Substring(dot);
+                        var safe = true;
+                        foreach (var c in ext)
+                        {
+                            if (!char.IsLetterOrDigit(c) && c != '.') { safe = false; break; }
+                        }
+                        if (safe) shape += " ext=" + ext;
+                    }
+                }
+            }
+            var host = uri.IsDefaultPort ? uri.Host : uri.Host + ":" + uri.Port;
+            return uri.Scheme + "://" + host + shape;
         }
     }
 }

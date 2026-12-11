@@ -320,6 +320,42 @@ namespace Nuvio.Playback
             }
         }
 
+        // Log-safe path shape: a whitelisted first segment (the route
+        // kind — /play/, /direct/) plus the file extension when one is
+        // present. Every other segment may carry a token and is never
+        // logged; an unknown route logs as /... .
+        private static string PathShape(Uri uri)
+        {
+            var segments = uri.AbsolutePath.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+            var shape = "/...";
+            if (segments.Length > 0)
+            {
+                var first = segments[0].ToLowerInvariant();
+                if (first == "play" || first == "direct" || first == "stream" ||
+                    first == "video" || first == "movie" || first == "download" ||
+                    first == "api" || first == "hls" || first == "dash")
+                {
+                    shape = "/" + first + "/...";
+                }
+            }
+            if (segments.Length > 0)
+            {
+                var last = segments[segments.Length - 1];
+                var dot = last.LastIndexOf('.');
+                if (dot > 0 && dot < last.Length - 1 && last.Length - dot <= 6)
+                {
+                    var ext = last.Substring(dot).ToLowerInvariant();
+                    var safe = true;
+                    foreach (var c in ext)
+                    {
+                        if (!char.IsLetterOrDigit(c) && c != '.') { safe = false; break; }
+                    }
+                    if (safe) shape += " ext=" + ext;
+                }
+            }
+            return shape;
+        }
+
         private async Task OpenSourceAsync(OpenRequest request, Uri uri, long generation, CancellationToken token)
         {
             FFmpegMediaSource ffmpegSource = null;
@@ -334,11 +370,12 @@ namespace Nuvio.Playback
             {
                 var hasHeaders = request.Headers != null && request.Headers.Count > 0;
                 var adaptive = StreamAnalysis.IsAdaptiveUrl(uri.AbsoluteUri);
-                // Diagnostic only: header names, host and path — never header
-                // values or the query string, which may carry tokens.
+                // Diagnostic only: header names, host and path shape —
+                // never header values, the query string, or path
+                // segments, which may carry tokens.
                 Log.Write("Opening FFmpeg media: adaptive=" + adaptive +
                     " headers=" + (hasHeaders ? string.Join(",", request.Headers.Keys) : "none") +
-                    " host=" + uri.Host + " path=" + uri.AbsolutePath);
+                    " host=" + uri.Host + " path=" + PathShape(uri));
                 // Requested decoder only: FFmpegInteropX reports the ACTUAL
                 // decoder (VideoStreamInfo.DecoderEngine) once playback has
                 // started — see LogActualDecoder, called when the video is
@@ -448,6 +485,26 @@ namespace Nuvio.Playback
             options["reconnect_on_network_error"] = "1";
             options["timeout"] = "10000000";
             options["stimeout"] = "10000000";
+            // Always identify ourselves: without this, header-less
+            // opens go out with FFmpeg's Lavf default user agent,
+            // which some resolvers tarpit. A caller-supplied
+            // User-Agent header wins over the default. (FFmpeg HTTP
+            // protocol option name: user_agent.)
+            var userAgent = DefaultUserAgent;
+            if (request != null && request.Headers != null)
+            {
+                foreach (var header in request.Headers)
+                {
+                    if (header.Key != null &&
+                        header.Key.Equals("User-Agent", StringComparison.OrdinalIgnoreCase) &&
+                        !string.IsNullOrWhiteSpace(header.Value))
+                    {
+                        userAgent = header.Value;
+                        break;
+                    }
+                }
+            }
+            options["user_agent"] = userAgent;
             config.General.ReadAheadBufferEnabled = true;
             config.General.ReadAheadBufferDuration = TimeSpan.FromSeconds(30);
             config.General.ReadAheadBufferSize = 100 * 1024 * 1024;
@@ -838,17 +895,46 @@ namespace Nuvio.Playback
             try
             {
                 var source = _ffmpegSource;
-                if (source == null || source.VideoStreams == null || source.VideoStreams.Count == 0)
+                if (source == null)
                 {
-                    Log.Write("FFmpeg decoder (" + context + "): no video stream info available");
+                    Log.Write("FFmpeg decoder (" + context + "): no stream info available");
                     return;
                 }
-                foreach (var stream in source.VideoStreams)
+                if (source.VideoStreams == null || source.VideoStreams.Count == 0)
                 {
+                    Log.Write("FFmpeg decoder (" + context + "): no video stream info available");
+                }
+                if (source.VideoStreams != null) foreach (var stream in source.VideoStreams)
+                {
+                    // Format details are log-only diagnostics for the
+                    // slow-rate (0.85x) investigation: fps/bitrate/
+                    // bit depth/HDR separate an encode-throughput
+                    // ceiling from an audio-clock or starvation cause.
+                    // FFmpegInteropX exposes no codec profile, so
+                    // bitsPerSample + HDR flags are the Main10 signal.
                     Log.Write("FFmpeg decoder (" + context + "): actual=" + stream.DecoderEngine +
                         " hwAccel=" + stream.HardwareDecoderStatus +
                         " codec=" + (stream.CodecName ?? string.Empty) +
+                        " size=" + stream.PixelWidth + "x" + stream.PixelHeight +
+                        " fps=" + stream.FramesPerSecond.ToString("F3", CultureInfo.InvariantCulture) +
+                        " bitrate=" + stream.Bitrate +
+                        " bitsPerSample=" + stream.BitsPerSample +
+                        " hdrMetadata=" + stream.HasHdrMetadata +
+                        " hdrActive=" + stream.IsHdrActive +
                         " requested=" + (_hardwareDecodingRequested ? "D3D11 hardware" : "software"));
+                }
+                if (source.AudioStreams != null)
+                {
+                    foreach (var stream in source.AudioStreams)
+                    {
+                        Log.Write("FFmpeg audio (" + context + "): codec=" + (stream.CodecName ?? string.Empty) +
+                            " bitrate=" + stream.Bitrate +
+                            " channels=" + stream.Channels +
+                            " layout=" + (stream.ChannelLayout ?? string.Empty) +
+                            " sampleRate=" + stream.SampleRate +
+                            " bitsPerSample=" + stream.BitsPerSample +
+                            " decoder=" + stream.DecoderEngine);
+                    }
                 }
             }
             catch (Exception ex)

@@ -45,6 +45,20 @@ namespace Nuvio.Playback
         private bool _supportsRanges;
         private bool _aborted;
         private bool _retriedRead;
+        // True once the current body has returned 0 bytes (clean EOF).
+        // Cleared when OpenAt swaps a fresh body in. Seek must not
+        // short-circuit to the current position on an EOF'd body: the
+        // demuxer would be told the seek worked and then read EOF again.
+        private bool _bodyAtEof;
+        // Consecutive premature-EOF resumes that yielded zero bytes
+        // (see Read). Capped at 3, then the dead state governs retries.
+        // Reset on any positive read, on a successful OpenAt/Seek, and
+        // when the dead state rearms for a fresh bout.
+        private int _zeroYieldEofResumes;
+        // Last Content-Range instrumentation line (see OpenAt): normal
+        // opens are throttled to one line per 30s so demux seek-scatter
+        // cannot flood the log; mismatches always log.
+        private long _lastContentRangeLogTicks;
         // Simple-UA fallback (428/403) is logged once per input: seeks and
         // read-resumes re-enter OpenAt, and their failure logging is
         // already throttled — the UA lines must not flood past it.
@@ -193,6 +207,10 @@ namespace Nuvio.Playback
         {
             Interlocked.Increment(ref _readCount);
             Interlocked.Exchange(ref _lastReadUtcTicks, DateTime.UtcNow.Ticks);
+            if (_aborted)
+            {
+                return -1;
+            }
             var resumedFromDead = false;
             long failedReadsBeforeRecovery = 0;
             var entryPos = _position;
@@ -204,6 +222,11 @@ namespace Nuvio.Playback
                     failedReadsBeforeRecovery = _deadReadCount;
                     _dead = false;
                     _retriedRead = false;
+                    // A fresh bout after the 5s dead wait: the
+                    // premature-EOF cap below must not carry over, or
+                    // the rearmed read would re-enter the dead state
+                    // without ever reopening the stream.
+                    _zeroYieldEofResumes = 0;
                 }
                 else
                 {
@@ -213,11 +236,7 @@ namespace Nuvio.Playback
             }
             try
             {
-                var read = ReadOnce(len);
-                if (resumedFromDead && read > 0)
-                {
-                    Log.Write("Stream read recovered at " + entryPos + " after " + failedReadsBeforeRecovery + " failed reads");
-                }
+                var read = ReadWithEofResume(len, resumedFromDead, entryPos, failedReadsBeforeRecovery);
                 _retriedRead = false;
                 return read;
             }
@@ -237,16 +256,16 @@ namespace Nuvio.Playback
                     try
                     {
                         OpenAt(_position);
-                        var read = ReadOnce(len);
-                        if (resumedFromDead && read > 0)
-                        {
-                            Log.Write("Stream read recovered at " + entryPos + " after " + failedReadsBeforeRecovery + " failed reads");
-                        }
+                        var read = ReadWithEofResume(len, resumedFromDead, entryPos, failedReadsBeforeRecovery);
                         _retriedRead = false;
                         return read;
                     }
                     catch (Exception retryEx)
                     {
+                        if (_aborted)
+                        {
+                            return -1;
+                        }
                         Log.Error("Resuming the stream failed", retryEx);
                         EnterDead(retryEx);
                     }
@@ -266,6 +285,67 @@ namespace Nuvio.Playback
                 return -1;
             }
 
+            // One read, resuming in place on a premature EOF: a clean
+            // 0-byte read well before the known end of the file (a
+            // truncated or capped range body) is not the end of the
+            // stream, so reopen at the same position and read again
+            // instead of reporting EOF to VLC. At most 3 consecutive
+            // resumes that again yield zero bytes; after that the dead
+            // state (5s rearm) governs further retries. Honest EOF at
+            // or past the known length still returns 0. Exceptions from
+            // the read itself propagate to the caller's resume path; a
+            // failed reopen follows the exception-resume pattern (log,
+            // EnterDead, -1) rather than reopening twice.
+            int ReadWithEofResume(uint length, bool recoveredFromDead, ulong recoveredEntryPos, long recoveredFailedReads)
+            {
+                while (true)
+                {
+                    var read = ReadOnce(length);
+                    if (read > 0)
+                    {
+                        if (recoveredFromDead)
+                        {
+                            Log.Write("Stream read recovered at " + recoveredEntryPos + " after " + recoveredFailedReads + " failed reads");
+                        }
+                        return read;
+                    }
+                    if (_aborted)
+                    {
+                        return -1;
+                    }
+                    if (!_supportsRanges || _length == 0 || _position >= _length)
+                    {
+                        return 0;
+                    }
+                    if (_zeroYieldEofResumes >= 3)
+                    {
+                        Log.Write("Stream premature EOF at " + _position + " of " + _length + " from host " + _uri.Host + " persisted after 3 resumes; entering dead state");
+                        EnterDead(new IOException("Premature EOF at " + _position + " of " + _length));
+                        return -1;
+                    }
+                    var attempt = _zeroYieldEofResumes + 1;
+                    Log.Write("Stream premature EOF at " + _position + " of " + _length + " from host " + _uri.Host + "; resuming (attempt " + attempt + "/3)");
+                    try
+                    {
+                        OpenAt(_position);
+                    }
+                    catch (Exception resumeEx)
+                    {
+                        if (_aborted)
+                        {
+                            return -1;
+                        }
+                        Log.Error("Resuming the stream failed", resumeEx);
+                        EnterDead(resumeEx);
+                        return -1;
+                    }
+                    // OpenAt resets the counter on success (a fresh body
+                    // from a seek starts clean); restore this bout's
+                    // count so consecutive zero-yield resumes still cap.
+                    _zeroYieldEofResumes = attempt;
+                }
+            }
+
             int ReadOnce(uint length)
             {
                 var body = _body;
@@ -282,6 +362,12 @@ namespace Nuvio.Playback
                     {
                         Marshal.Copy(_buffer, 0, buf, read);
                         _position += (ulong)read;
+                        _bodyAtEof = false;
+                        _zeroYieldEofResumes = 0;
+                    }
+                    else if (read == 0)
+                    {
+                        _bodyAtEof = true;
                     }
                     return read;
                 }
@@ -294,8 +380,16 @@ namespace Nuvio.Playback
 
         public override bool Seek(ulong offset)
         {
-            if (offset == _position && _body != null)
+            if (_aborted)
             {
+                return false;
+            }
+            // Same position with a live body needs no reopen — unless
+            // that body already hit EOF, in which case the seek must
+            // reopen or the next read reports EOF again.
+            if (offset == _position && _body != null && !_bodyAtEof)
+            {
+                _zeroYieldEofResumes = 0;
                 return true;
             }
             if (!_supportsRanges)
@@ -456,6 +550,37 @@ namespace Nuvio.Playback
                     _uri = response.RequestMessage.RequestUri;
                 }
                 var range = response.Content.Headers.ContentRange;
+                // Instrumentation only, log-and-allow: record what the
+                // server says the body covers (WinRT names:
+                // FirstBytePosition/LastBytePosition/Length, all
+                // Nullable<ulong> per Microsoft Learn) against the
+                // requested offset. A capped window (last byte well
+                // before Length-1) or a misaligned first byte would
+                // otherwise be invisible until the body EOFs early.
+                // Mismatches log every time; normal opens throttle to
+                // one line per 30s so demux seek-scatter cannot flood.
+                // Host and byte offsets only, never the URL.
+                if (range != null || response.StatusCode == HttpStatusCode.PartialContent)
+                {
+                    ulong? rangeFrom = range == null ? null : range.FirstBytePosition;
+                    ulong? rangeTo = range == null ? null : range.LastBytePosition;
+                    ulong? rangeLength = range == null ? null : range.Length;
+                    var rangeMismatch = !rangeFrom.HasValue || rangeFrom.Value != offset ||
+                        !rangeTo.HasValue ||
+                        (response.StatusCode == HttpStatusCode.PartialContent && !rangeLength.HasValue);
+                    var nowTicks = DateTime.UtcNow.Ticks;
+                    if (rangeMismatch ||
+                        _lastContentRangeLogTicks == 0 ||
+                        (nowTicks - _lastContentRangeLogTicks) >= TimeSpan.FromSeconds(30).Ticks)
+                    {
+                        _lastContentRangeLogTicks = nowTicks;
+                        Log.Write((rangeMismatch ? "Content-Range mismatch" : "Content-Range") +
+                            " from host " + _uri.Host + ": requested=" + offset +
+                            " from=" + (rangeFrom.HasValue ? rangeFrom.Value.ToString() : "none") +
+                            " to=" + (rangeTo.HasValue ? rangeTo.Value.ToString() : "none") +
+                            " length=" + (rangeLength.HasValue ? rangeLength.Value.ToString() : "none"));
+                    }
+                }
                 if (response.StatusCode == HttpStatusCode.PartialContent && range != null && range.Length.HasValue)
                 {
                     _length = range.Length.Value;
@@ -496,6 +621,8 @@ namespace Nuvio.Playback
                     _position = offset;
                     _dead = false;
                     _retriedRead = false;
+                    _bodyAtEof = false;
+                    _zeroYieldEofResumes = 0;
                 }
             }
             finally
@@ -575,25 +702,52 @@ namespace Nuvio.Playback
 
         /// <summary>Waits for one network step with a hard 15s bound: the
         /// input thread is freed at the timeout even if the WinRT stack
-        /// ignores the cancellation request. A late result is disposed so no
-        /// socket leaks. A cancelled wait (Abort() fired) is reported as an
+        /// ignores the cancellation request. The bound delay also carries
+        /// the abort token, so Abort() frees the input thread at once
+        /// even when the WinRT task itself ignores cancellation and
+        /// never completes. A late result is disposed so no socket
+        /// leaks. A cancelled wait (Abort() fired) is reported as an
         /// OperationCanceledException, as before.</summary>
         private T WaitBounded<T>(Task<T> task, string op, ulong position)
         {
-            var completed = Task.WhenAny(task, Task.Delay(RequestTimeout)).GetAwaiter().GetResult();
+            // Capture the source at entry: Close() disposes it and nulls
+            // the field, and reading Token from a disposed source
+            // throws, so both the capture and the token read are
+            // guarded. With no usable source the wait is timeout-only,
+            // exactly as before.
+            var cts = _cts;
+            Task bound;
+            try
+            {
+                bound = cts == null
+                    ? Task.Delay(RequestTimeout)
+                    : Task.Delay(RequestTimeout, cts.Token);
+            }
+            catch (ObjectDisposedException)
+            {
+                cts = null;
+                bound = Task.Delay(RequestTimeout);
+            }
+            var completed = Task.WhenAny(task, bound).GetAwaiter().GetResult();
             if (!ReferenceEquals(completed, task))
             {
-                var ignored = task.ContinueWith(t =>
+                DisposeLateResult(task);
+                var abortRequested = false;
+                if (cts != null)
                 {
-                    if (t.Status == TaskStatus.RanToCompletion)
+                    try
                     {
-                        var disposable = t.Result as IDisposable;
-                        if (disposable != null)
-                        {
-                            disposable.Dispose();
-                        }
+                        abortRequested = cts.IsCancellationRequested;
                     }
-                }, TaskScheduler.Default);
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                }
+                if (abortRequested)
+                {
+                    Log.Write("HTTP request cancelled (op=" + op + ")");
+                    throw new OperationCanceledException();
+                }
                 throw new IOException("HTTP request timed out (op=" + op + " at " + position + ")");
             }
             if (task.IsCanceled)
@@ -605,6 +759,24 @@ namespace Nuvio.Playback
                 throw new OperationCanceledException();
             }
             return task.GetAwaiter().GetResult();
+        }
+
+        // A wait that ended by timeout or abort leaves the network task
+        // running; dispose its result if it ever arrives so no socket
+        // leaks.
+        private static void DisposeLateResult<T>(Task<T> task)
+        {
+            var ignored = task.ContinueWith(t =>
+            {
+                if (t.Status == TaskStatus.RanToCompletion)
+                {
+                    var disposable = t.Result as IDisposable;
+                    if (disposable != null)
+                    {
+                        disposable.Dispose();
+                    }
+                }
+            }, TaskScheduler.Default);
         }
 
         private void EnterDead(Exception ex)

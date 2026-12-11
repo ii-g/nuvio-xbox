@@ -109,6 +109,11 @@ namespace Nuvio.ViewModels
         private const int FallbackDelayMs = 1500;
         private const int StallCheckMs = 5000;
         private const int StallTimeoutMs = 15000;
+        // A backward seek leaves the forward-only read-ahead window and
+        // must reconnect over the network; slow endpoints can need
+        // 13-15s for that. Give the seek this long (or until playback
+        // passes the target) before stall accumulation resumes.
+        private const int StallSeekGraceMs = 30000;
         // F2: a later stall is a new incident, not the second consecutive
         // one, after this much continuous healthy playback — then the
         // counter resets (see OnStallTimerTick).
@@ -205,6 +210,12 @@ namespace Nuvio.ViewModels
         // OnStallTimerTick just before it calls Start; Start consumes it).
         private double _stallHealthyMs;
         private bool _stallReconnectPending;
+        // Seek grace for the stall detector: while UtcNow is before
+        // _stallSeekGraceUntil and position has not passed the seek
+        // target, samples only re-baseline — they never accumulate
+        // as slow. Cleared on a new open and once the target passes.
+        private DateTime _stallSeekGraceUntil = DateTime.MinValue;
+        private double _stallSeekTarget = double.NaN;
         private bool _fallbackNoticeShown;
         private bool _sessionStarted;
         private StreamItem _fallbackTarget;
@@ -744,6 +755,8 @@ namespace Nuvio.ViewModels
             // belongs to the previous source).
             _stallCheckPosition = double.NaN;
             _stallSlowMs = 0;
+            _stallSeekGraceUntil = DateTime.MinValue;
+            _stallSeekTarget = double.NaN;
             // Stall counter: a reconnect after a stall keeps the counter (so
             // a second stall escalates to the next source); any other open
             // resets it — a user re-open is a fresh viewing, not a
@@ -1037,6 +1050,23 @@ namespace Nuvio.ViewModels
             // CurrentTime()), so its delta over wall time is the true rate.
             var now = DateTime.UtcNow;
             var position = _lastTime;
+            // Seek grace: a seek still in flight (position has not
+            // passed the target) only re-baselines. Without this the
+            // first post-seek sample compared against the pre-seek
+            // position, counted the whole interval as slow, and the
+            // detector reconnected ~12s after a backward seek —
+            // pre-empting a network reconnect that needs 13-15s on
+            // slow endpoints.
+            if (now < _stallSeekGraceUntil &&
+                (double.IsNaN(_stallSeekTarget) || position < _stallSeekTarget + 0.5))
+            {
+                _stallCheckPosition = position;
+                _stallCheckAt = now;
+                _stallSlowMs = 0;
+                return;
+            }
+            _stallSeekGraceUntil = DateTime.MinValue;
+            _stallSeekTarget = double.NaN;
             if (double.IsNaN(_stallCheckPosition))
             {
                 _stallCheckPosition = position;
@@ -1048,6 +1078,15 @@ namespace Nuvio.ViewModels
             _stallCheckPosition = position;
             _stallCheckAt = now;
             if (wallMs <= 0) return;
+            // A backward jump the seek path did not announce (engine
+            // repositioning, resume correction) is a new baseline,
+            // not slow playback: never accumulate it as a stall.
+            if (progressSeconds < -0.5)
+            {
+                _stallSlowMs = 0;
+                _stallHealthyMs = 0;
+                return;
+            }
             // Half the requested rate: a 1x stream crawling at 0.089x trips
             // it, while a deliberate 0.5x speed does not.
             var expected = Rate > 0 ? Rate : 1;
@@ -1086,7 +1125,10 @@ namespace Nuvio.ViewModels
                 // so the reconnect re-tries FFmpeg in auto instead of
                 // being refused or routed straight to VLC.
                 if (Stream != null) _player.ForgetUrl(Stream.Url);
-                Start(Stream, CurrentTime());
+                // Reconnect from the last reported position, not
+                // CurrentTime(): extrapolation runs past the frozen
+                // position by the whole stall duration.
+                Start(Stream, _lastTime);
             }
             else
             {
@@ -1112,6 +1154,10 @@ namespace Nuvio.ViewModels
         ///               unsupported decoder.
         ///   transient — retry the same source (same engine, via
         ///               ForgetUrl) first, then refresh, then advance.
+        ///               OpenTimeout is the exception: the open just
+        ///               spent its full 30s guard, so a same-source
+        ///               retry replays the identical wait; it goes
+        ///               straight to refresh/advance instead.
         ///   unknown   — legacy order: refresh if credentialed, one
         ///               same-source retry, then the next source.
         /// A stall failure skips the retry — the stall already
@@ -1154,7 +1200,11 @@ namespace Nuvio.ViewModels
             }
             if (errorClass == "transient")
             {
-                if (allowSameSourceRetry && TryStartSameSourceRetry()) return;
+                var openTimeout = failureKind == "OpenTimeout" ||
+                    failureKind == "VlcOpenTimeout" || failureKind == "timeout";
+                if (openTimeout)
+                    Log.Write("Recovery: open timeout; skipping same-source retry");
+                else if (allowSameSourceRetry && TryStartSameSourceRetry()) return;
                 if (TryStartLinkRefresh(expiredClass: false)) return;
                 ScheduleNextSource(reason);
                 return;
@@ -1676,6 +1726,14 @@ namespace Nuvio.ViewModels
             var target = Math.Max(0, Duration > 0 ? Math.Min(Duration - 1, time) : time);
             _lastTime = target;
             _lastTimeAt = DateTime.UtcNow;
+            // Stall detector: reset its baseline and grant the seek
+            // grace window (see OnStallTimerTick). The read-ahead
+            // buffer is forward-only, so a backward seek reconnects
+            // over the network and must not read as a stall.
+            _stallCheckPosition = double.NaN;
+            _stallSlowMs = 0;
+            _stallSeekTarget = target;
+            _stallSeekGraceUntil = DateTime.UtcNow.AddMilliseconds(StallSeekGraceMs);
             _player.Seek(target);
             Log.Write("Player seek: from=" + from.ToString("F1", CultureInfo.InvariantCulture) + "s to=" + target.ToString("F1", CultureInfo.InvariantCulture) + "s");
             RenderTimeline();

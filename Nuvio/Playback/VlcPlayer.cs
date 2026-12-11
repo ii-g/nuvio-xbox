@@ -28,6 +28,20 @@ namespace Nuvio.Playback
     {
         private const int NetworkCachingMs = 3000;
         private const int MaxReconnects = 5;
+        // Reconnect loop guard: a drop whose attempt never advanced the
+        // position past its start baseline is deterministic (the 795s
+        // resume-point EOF of build 752 retried identically), so only
+        // this many zero-advance reconnects are tried before the error
+        // is surfaced to the recovery ladder instead. Drops after real
+        // advance keep the full MaxReconnects budget.
+        private const int MaxZeroAdvanceReconnects = 2;
+        // How far past the attempt baseline TimeChanged must report
+        // before the attempt counts as genuinely played.
+        private const long AdvanceThresholdMs = 1000;
+        // Backoff before a reconnect StartPlayback: base, doubling per
+        // attempt, capped. Applied off-queue (see TryReconnect).
+        private static readonly TimeSpan ReconnectBackoffBase = TimeSpan.FromSeconds(1);
+        private static readonly TimeSpan ReconnectBackoffMax = TimeSpan.FromSeconds(4);
         // How far from the end a stop has to be before it counts as a dropped connection.
         private const long EarlyEndToleranceMs = 60000;
         private const string PlaybackErrorMessage = "VLC could not play this stream.";
@@ -99,11 +113,12 @@ namespace Nuvio.Playback
         private MediaPlayer _lastAbandonedPlayer;
         // Detach (step 2a, layer 1) is requested once per abandoned epoch.
         private long _lastDetachEpoch = -1;
-        // Layer 2 (step 2a) is implemented but OFF by default: the surface
-        // is only replaced after the stop diagnostics prove the stuck
-        // thread is inside vout teardown. Flip only on an explicit
-        // decision; while off, the timeout branch logs the skip.
-        private static readonly bool ReplaceSurfaceOnAbandonedStop = false;
+        // Layer 2 (step 2a): replace the surface after a stop outran
+        // StopGrace with a live vout — the abandoned vout keeps
+        // referencing the old swap chain, which is the black-screen
+        // mechanism. Enabled for device testing; the timeout branch
+        // logs every request/skip/completion.
+        private static readonly bool ReplaceSurfaceOnAbandonedStop = true;
         private long _lastSurfaceReplaceEpoch = -1;
         private long _surfaceReplacementEpoch = -1;
         // Epoch of the last layer-2 re-create that finished on the new
@@ -116,8 +131,8 @@ namespace Nuvio.Playback
         // Per-film recreation: set when a new film opens on VLC (see
         // RequestRecreationOnNextOpen). The next swap-chain options
         // arrival routes to the same layer-2 re-create — but this flag is
-        // a plain open decision, not gated by ReplaceSurfaceOnAbandonedStop
-        // (which stays false): every new film gets a fresh LibVLC on a
+        // a plain open decision, not gated by ReplaceSurfaceOnAbandonedStop:
+        // every new film gets a fresh LibVLC on a
         // fresh swap chain, so a poisoned surface never outlives its film.
         private bool _recreateOnNextOpen;
         // True once VLC has played any film in this app lifetime (sticky:
@@ -187,6 +202,14 @@ namespace Nuvio.Playback
         private volatile bool _hasPlayed;
         private bool _inputStarted;
         private int _reconnects;
+        // Worker only: generation of the reconnect currently waiting out
+        // its backoff (0 = none). A delayed reconnect whose generation
+        // no longer matches was superseded and must not start playback.
+        private int _reconnectGeneration;
+        private int _reconnectPendingGeneration;
+        // Worker only: last selected-audio format line logged, so
+        // RefreshTracks logs once per distinct selection/format.
+        private string _lastAudioFormatLog;
         private bool _wantPaused;
         private int _wantVolume = 100;
         private bool _wantMute;
@@ -238,6 +261,14 @@ namespace Nuvio.Playback
         private long _workerLoadSeq;
         private long _lastTimeMs;
         private long _lengthMs;
+        // Reconnect loop guard, shared between the TimeChanged callback
+        // thread (sets _attemptAdvanced, resets the count on advance)
+        // and the worker (resets per attempt in StartPlayback, counts
+        // zero-advance drops in TryReconnect). Interlocked/Volatile
+        // only, like _lastTimeMs.
+        private long _attemptBaselineMs;
+        private int _attemptAdvanced;
+        private int _zeroAdvanceReconnects;
         private int _trackRefreshQueued;
 
         public VlcPlayer(CoreDispatcher dispatcher)
@@ -777,6 +808,12 @@ namespace Nuvio.Playback
                 _lastVlcStatsLog = DateTime.MinValue;
                 _lastTimeReport = DateTime.MinValue;
                 _reconnects = 0;
+                Interlocked.Exchange(ref _zeroAdvanceReconnects, 0);
+                Interlocked.Exchange(ref _attemptAdvanced, 0);
+                // Invalidate any reconnect still waiting out its backoff
+                // for the previous load; its generation no longer matches.
+                _reconnectPendingGeneration = 0;
+                _lastAudioFormatLog = null;
                 _pendingSeekMs = -1;
                 _wantPaused = false;
                 _wantAudioTrack = null;
@@ -819,6 +856,9 @@ namespace Nuvio.Playback
                 Interlocked.Exchange(ref _workerLoadSeq, seq);
                 _request = null;
                 _hasPlayed = false;
+                // A reconnect waiting out its backoff must not restart
+                // playback after this stop (generation mismatch).
+                _reconnectPendingGeneration = 0;
                 // A swap-chain re-create deferred while a stream was playing takes effect now
                 // that playback has stopped; the next Open uses the fresh instance.
                 MaybeRecreateWithSwapChainOptions();
@@ -1159,7 +1199,15 @@ namespace Nuvio.Playback
                 }
             }
             _inputStarted = false;
-            Interlocked.Exchange(ref _lastTimeMs, (long)(startSeconds * 1000));
+            // Baseline for the reconnect loop guard: this attempt counts
+            // as genuinely played only once TimeChanged reports a
+            // position past baseline + AdvanceThresholdMs. Baseline
+            // first, then clear the flag, so a stale TimeChanged from
+            // the previous attempt cannot mark this one advanced.
+            var baselineMs = (long)(startSeconds * 1000);
+            Interlocked.Exchange(ref _attemptBaselineMs, baselineMs);
+            Interlocked.Exchange(ref _attemptAdvanced, 0);
+            Interlocked.Exchange(ref _lastTimeMs, baselineMs);
             var options = new List<string>
             {
                 ":network-caching=" + NetworkCachingMs,
@@ -1900,6 +1948,17 @@ namespace Nuvio.Playback
                 // reconnect and the pause/end flush below read it); only
                 // the UI post is coalesced, latest posted value wins.
                 Interlocked.Exchange(ref _lastTimeMs, time);
+                // Reconnect loop guard (VLC callback thread): the first
+                // report past baseline + threshold marks this attempt as
+                // genuinely played and clears the zero-advance count.
+                // _hasPlayed gates out a stale report from the previous
+                // load arriving before this load's first Playing.
+                if (_hasPlayed &&
+                    time > Interlocked.Read(ref _attemptBaselineMs) + AdvanceThresholdMs &&
+                    Interlocked.Exchange(ref _attemptAdvanced, 1) == 0)
+                {
+                    Interlocked.Exchange(ref _zeroAdvanceReconnects, 0);
+                }
                 if (TryClaimTimePost())
                 {
                     PostFromVlc(seq => OnTimeChanged(time));
@@ -2147,19 +2206,35 @@ namespace Nuvio.Playback
             // before the end, pick the stream back up where it stopped instead of ending playback.
             var length = Interlocked.Read(ref _lengthMs);
             var time = Interlocked.Read(ref _lastTimeMs);
-            if (_hasPlayed && length > 0 && time + EarlyEndToleranceMs < length && TryReconnect(time / 1000.0))
+            var earlyEnd = _hasPlayed && length > 0 && time + EarlyEndToleranceMs < length;
+            if (earlyEnd && TryReconnect(time / 1000.0))
             {
                 return;
             }
             // A stream that ends before it ever played failed to open; reporting it as finished
-            // would make the app move on to the next episode.
+            // would make the app move on to the next episode. An early end
+            // whose reconnect was refused (cap or zero-advance guard) is
+            // likewise a dropped stream, not a finish: reporting "eof"
+            // far from the length would skip the recovery ladder. True
+            // "eof" is only an end at/near the length (or unknown length).
             var failedToOpen = !_hasPlayed;
-            var errorKind = failedToOpen ? ClassifyVlcFailure() : null;
-            if (failedToOpen)
+            var droppedEarly = earlyEnd;
+            var isError = failedToOpen || droppedEarly;
+            // ClassifyVlcFailure reads _hasPlayed: a dropped-early end
+            // classifies VlcNetworkError/VlcPlaybackError (both transient,
+            // so the ladder retries/advances instead of finishing).
+            var errorKind = isError ? ClassifyVlcFailure() : null;
+            if (isError)
             {
                 Interlocked.Exchange(ref _openFailedSeq, seq);
             }
-            Log.Write(failedToOpen ? "Stream ended before it played (" + errorKind + ", state=" + SafeState() + ")" : "Stream finished");
+            Log.Write(failedToOpen
+                ? "Stream ended before it played (" + errorKind + ", state=" + SafeState() + ")"
+                : droppedEarly
+                    ? "Stream dropped early, reconnect refused (" + errorKind + ", class=" +
+                        PlaybackErrorClassifier.Classify(errorKind, 0) + ", state=" + SafeState() + ") at " +
+                        Math.Round(time / 1000.0) + "s of " + Math.Round(length / 1000.0) + "s"
+                    : "Stream finished");
             RunOnUi(() =>
             {
                 if (seq == _loadSeq)
@@ -2170,7 +2245,7 @@ namespace Nuvio.Playback
                     {
                         OnTimeChanged(Interlocked.Read(ref _lastTimeMs), force: true);
                     }
-                    RaiseEnded(failedToOpen ? "error" : "eof", failedToOpen ? PlaybackErrorMessage : null, errorKind);
+                    RaiseEnded(isError ? "error" : "eof", isError ? PlaybackErrorMessage : null, errorKind);
                 }
             });
         }
@@ -2202,16 +2277,63 @@ namespace Nuvio.Playback
             });
         }
 
-        // Worker.
+        // Worker. Returns true when a reconnect was scheduled (the caller
+        // must not surface an error); false when reconnecting is refused
+        // and the caller surfaces a classified error to the ladder.
         private bool TryReconnect(double resumeSeconds)
         {
-            if (_request == null || _reconnects >= MaxReconnects)
+            if (_request == null)
             {
                 return false;
             }
+            // A reconnect for this drop is already waiting out its
+            // backoff (EndReached and EncounteredError can both fire for
+            // one drop): do not count or schedule a second one.
+            if (_reconnectPendingGeneration != 0)
+            {
+                return true;
+            }
+            if (_reconnects >= MaxReconnects)
+            {
+                Log.Write("Stream dropped, reconnect cap reached (attempts=" + _reconnects + "); surfacing error");
+                return false;
+            }
+            // Loop guard: an attempt that never advanced past its start
+            // baseline will drop identically at the same resume point,
+            // so after MaxZeroAdvanceReconnects such reconnects, refuse
+            // and let the caller surface a transient error (link
+            // refresh / source advance) instead of retrying identically.
+            var advanced = Volatile.Read(ref _attemptAdvanced) != 0;
+            if (!advanced)
+            {
+                if (Volatile.Read(ref _zeroAdvanceReconnects) >= MaxZeroAdvanceReconnects)
+                {
+                    Log.Write("Stream dropped without advancing past " +
+                        Math.Round(Interlocked.Read(ref _attemptBaselineMs) / 1000.0) +
+                        "s (zero-advance reconnects=" + Volatile.Read(ref _zeroAdvanceReconnects) +
+                        "); surfacing error instead of reconnecting");
+                    return false;
+                }
+                Interlocked.Increment(ref _zeroAdvanceReconnects);
+            }
             _reconnects++;
-            Log.Write("Stream dropped, reconnecting at " + Math.Round(resumeSeconds) + "s (attempt " + _reconnects + ")");
+            // Backoff off-queue: this serial worker also runs Stop/Open,
+            // so blocking it for the delay would postpone stop handling
+            // (the queue saturation of build 752). Schedule the restart
+            // with Task.Delay and re-enqueue it; the generation/seq/
+            // epoch/request checks below drop it if the load was
+            // superseded or stopped during the wait.
+            var shift = Math.Min(_reconnects - 1, 2);
+            var backoff = TimeSpan.FromTicks(Math.Min(
+                ReconnectBackoffMax.Ticks, ReconnectBackoffBase.Ticks << shift));
+            Log.Write("Stream dropped, reconnecting at " + Math.Round(resumeSeconds) + "s (attempt " + _reconnects +
+                ", advanced=" + advanced + ", zeroAdvance=" + Volatile.Read(ref _zeroAdvanceReconnects) +
+                ", backoff=" + (int)backoff.TotalMilliseconds + "ms)");
             var seq = Interlocked.Read(ref _workerLoadSeq);
+            var epoch = Interlocked.Read(ref _playerEpoch);
+            var request = _request;
+            var generation = ++_reconnectGeneration;
+            _reconnectPendingGeneration = generation;
             RunOnUi(() =>
             {
                 if (seq == _loadSeq)
@@ -2219,9 +2341,40 @@ namespace Nuvio.Playback
                     RaiseState("buffering", null);
                 }
             });
-            // A reconnect that cannot play (no usable player) reports the
-            // failure instead of claiming a reconnect happened.
-            return StartPlayback(resumeSeconds);
+            var ignored = Task.Delay(backoff).ContinueWith(_ => Enqueue(() =>
+            {
+                if (_reconnectPendingGeneration != generation)
+                {
+                    Log.Write("VLC reconnect skipped (superseded during backoff)");
+                    return;
+                }
+                _reconnectPendingGeneration = 0;
+                if (_request == null || !ReferenceEquals(_request, request) ||
+                    seq != Interlocked.Read(ref _workerLoadSeq) ||
+                    epoch != Interlocked.Read(ref _playerEpoch))
+                {
+                    Log.Write("VLC reconnect skipped (load superseded during backoff)");
+                    return;
+                }
+                // A reconnect that cannot play (no usable player) reports
+                // the failure instead of claiming a reconnect happened —
+                // the same classified error OnEncounteredError raises.
+                if (!StartPlayback(resumeSeconds))
+                {
+                    var errorKind = ClassifyVlcFailure();
+                    Interlocked.Exchange(ref _openFailedSeq, seq);
+                    Log.Write("VLC reconnect could not start (" + errorKind + ", class=" +
+                        PlaybackErrorClassifier.Classify(errorKind, 0) + ", state=" + SafeState() + ")");
+                    RunOnUi(() =>
+                    {
+                        if (seq == _loadSeq)
+                        {
+                            RaiseEnded("error", PlaybackErrorMessage, errorKind);
+                        }
+                    });
+                }
+            }), TaskScheduler.Default);
+            return true;
         }
 
         // Worker.
@@ -2301,6 +2454,7 @@ namespace Nuvio.Playback
             }
             var currentAudio = _mediaPlayer.AudioTrack;
             var currentSpu = _mediaPlayer.Spu;
+            LogSelectedAudioFormat(mediaTracks, currentAudio);
             var audio = TracksToJson(_mediaPlayer.AudioTrackDescription, mediaTracks, TrackType.Audio, currentAudio);
             var subtitles = TracksToJson(_mediaPlayer.SpuDescription, mediaTracks, TrackType.Text, currentSpu);
 
@@ -2317,6 +2471,39 @@ namespace Nuvio.Playback
                 payload.SetNamedValue("subtitleId", JsonValue.CreateNumberValue(currentSpu));
                 Raise("player.tracks", payload);
             });
+        }
+
+        // Worker. Audio-output diagnosis (build 752 WASAPI negotiation
+        // failure): the selected track's codec/channels/rate were never
+        // logged, so which format parameter the endpoint rejects was
+        // unprovable. Log once per distinct selection/format, not per
+        // refresh; format only — no URL/host/token data.
+        private void LogSelectedAudioFormat(MediaTrack[] mediaTracks, int selectedId)
+        {
+            if (selectedId < 0)
+            {
+                _lastAudioFormatLog = null;
+                return;
+            }
+            foreach (var mediaTrack in mediaTracks)
+            {
+                if (mediaTrack.Id != selectedId || mediaTrack.TrackType != TrackType.Audio)
+                {
+                    continue;
+                }
+                var line = "VLC selected audio track: id=" + selectedId +
+                    " codec=" + (FourCcToString(mediaTrack.Codec) ?? "?") +
+                    " channels=" + mediaTrack.Data.Audio.Channels +
+                    " rate=" + mediaTrack.Data.Audio.Rate;
+                if (line != _lastAudioFormatLog)
+                {
+                    _lastAudioFormatLog = line;
+                    Log.Write(line);
+                }
+                return;
+            }
+            // Selected id not in the media tracks yet; a later ES refresh
+            // retries, and the dedup line is left untouched.
         }
 
         private static JsonArray TracksToJson(LibVLCSharp.Shared.Structures.TrackDescription[] descriptions,
