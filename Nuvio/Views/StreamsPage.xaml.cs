@@ -46,6 +46,26 @@ namespace Nuvio.Views
         private string _backdropCurrentUrl;
         private int _backdropGeneration;
 
+        // Render coalescing (stutter audit finding 9): every addon
+        // arrival used to run a full RenderAll (chip rebuild, ItemsSource
+        // swap, synchronous UpdateLayout) on the UI thread, so N addons
+        // answering in a burst meant N full renders while the user was
+        // trying to navigate the list. Renders are now throttled to one
+        // per RenderCoalesceMs with a trailing render for arrivals that
+        // land inside the window, so a burst collapses to a few renders
+        // and the last arrival always renders. The first render and a
+        // filter-chip tap render immediately (arrival focus and tap
+        // feedback must not wait). All state here is UI-thread only:
+        // EntriesChanged is raised on the UI thread and DispatcherTimer
+        // ticks on it (Microsoft Learn, Windows.UI.Xaml.DispatcherTimer:
+        // Tick fires after Interval elapses and keeps firing until Stop
+        // is called; introduced in 10.0.10240.0).
+        private const int RenderCoalesceMs = 150;
+        private readonly DispatcherTimer _renderTimer = new DispatcherTimer();
+        private bool _renderPending;
+        private bool _forceNextRender;
+        private DateTime _lastRenderUtc = DateTime.MinValue;
+
         public StreamsPage()
         {
             InitializeComponent();
@@ -57,6 +77,8 @@ namespace Nuvio.Views
             ApplyFlowDirection(AppSettings.EffectiveIsRightToLeft());
             Loaded += (s, e) => ApplyFlowDirection(AppSettings.EffectiveIsRightToLeft());
             GotFocus += OnGotFocus;
+            _renderTimer.Interval = TimeSpan.FromMilliseconds(RenderCoalesceMs);
+            _renderTimer.Tick += OnRenderTimerTick;
             _viewModel.EntriesChanged += OnEntriesChanged;
             _viewModel.PropertyChanged += OnViewModelPropertyChanged;
         }
@@ -96,6 +118,9 @@ namespace Nuvio.Views
         protected override void OnNavigatedFrom(Windows.UI.Xaml.Navigation.NavigationEventArgs e)
         {
             base.OnNavigatedFrom(e);
+            // A coalesced render must not run after the page is gone.
+            _renderTimer.Stop();
+            _renderPending = false;
             _viewModel.Close();
             _viewModel.EntriesChanged -= OnEntriesChanged;
             _viewModel.PropertyChanged -= OnViewModelPropertyChanged;
@@ -123,6 +148,40 @@ namespace Nuvio.Views
 
         private void OnEntriesChanged(object sender, EventArgs e)
         {
+            if (!_forceNextRender && _lastRenderUtc != DateTime.MinValue &&
+                DateTime.UtcNow - _lastRenderUtc < TimeSpan.FromMilliseconds(RenderCoalesceMs))
+            {
+                // Inside the coalesce window: one trailing render covers
+                // this and any further arrivals until it fires. Restart
+                // is not needed (throttle, not debounce), so a steady
+                // stream of arrivals still renders every window instead
+                // of starving until the stream goes quiet.
+                _renderPending = true;
+                if (!_renderTimer.IsEnabled)
+                {
+                    var remainingMs = RenderCoalesceMs - (DateTime.UtcNow - _lastRenderUtc).TotalMilliseconds;
+                    _renderTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(1, remainingMs));
+                    _renderTimer.Start();
+                }
+                return;
+            }
+            RenderNow();
+        }
+
+        private void OnRenderTimerTick(object sender, object e)
+        {
+            _renderTimer.Stop();
+            if (!_renderPending) return;
+            _renderPending = false;
+            RenderNow();
+        }
+
+        private void RenderNow()
+        {
+            _forceNextRender = false;
+            _renderPending = false;
+            _renderTimer.Stop();
+            _lastRenderUtc = DateTime.UtcNow;
             RenderAll(resetScroll: false);
             // Re-render repair (Phase 3): RenderAll re-focuses the chip/row
             // it can still find, but drops focus silently when the focused
@@ -196,7 +255,10 @@ namespace Nuvio.Views
         {
             var button = sender as Button;
             if (button == null) return;
+            // A chip tap renders immediately, never coalesced away.
+            _forceNextRender = true;
             _viewModel.SetFilter(button.Tag as string);
+            _forceNextRender = false;
             // The filter change re-renders through EntriesChanged; the scroll
             // position resets, unlike a plain arrival of results.
             var scrollViewer = FindScrollViewer(StreamsListView);

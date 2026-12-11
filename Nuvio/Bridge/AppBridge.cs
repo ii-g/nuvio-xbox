@@ -243,6 +243,7 @@ namespace Nuvio.Bridge
                     _host.SetWebAppUrl(GetString(message, "url"));
                     break;
                 case "app.exit":
+                    Log.Flush();
                     Windows.UI.Xaml.Application.Current.Exit();
                     break;
                 case "net.fetch":

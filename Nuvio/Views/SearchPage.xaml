@@ -148,7 +148,7 @@
                                 <GridView ItemsSource="{Binding Items}" ItemTemplate="{StaticResource PosterCardTemplate}" ItemContainerStyle="{StaticResource CardGridViewItemStyle}" IsItemClickEnabled="True" SelectionMode="None" ItemClick="SearchRowGridView_ItemClick" Padding="{Binding FlowDirection, RelativeSource={RelativeSource Mode=Self}, Converter={StaticResource FlowDirectionToThicknessConverter}, ConverterParameter=row}" Margin="{Binding FlowDirection, RelativeSource={RelativeSource Mode=Self}, Converter={StaticResource FlowDirectionToThicknessConverter}, ConverterParameter=rowBleed}" ScrollViewer.HorizontalScrollBarVisibility="Hidden" ScrollViewer.VerticalScrollBarVisibility="Disabled" ScrollViewer.HorizontalScrollMode="Enabled" ScrollViewer.VerticalScrollMode="Disabled" ScrollViewer.BringIntoViewOnFocusChange="False">
                                     <GridView.ItemsPanel>
                                         <ItemsPanelTemplate>
-                                            <ItemsStackPanel Orientation="Horizontal"/>
+                                            <ItemsStackPanel Orientation="Horizontal" CacheLength="0.5"/>
                                         </ItemsPanelTemplate>
                                     </GridView.ItemsPanel>
                                 </GridView>

@@ -337,6 +337,7 @@ namespace Nuvio.Diagnostics
             }
             Log.Write("TEST suite DONE passed=" + passed + " failed=" + failed + " skipped=" + skipped
                 + " ms=" + stopwatch.ElapsedMilliseconds);
+            Log.Flush();
         }
 
         /// <summary>

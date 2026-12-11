@@ -155,6 +155,9 @@ namespace Nuvio.ViewModels
     {
         private const int HeroItemsMax = 6;
         private const int HeroCatalogsMax = 3;
+        // Quiet period before an addons-changed reload: stale-manifest refresh raises
+        // AddonsChanged once per addon, and each event used to trigger a full reload.
+        private const int AddonsReloadDebounceMs = 1500;
 
         private readonly StremioService _stremio;
         private readonly ProgressService _progress;
@@ -163,6 +166,16 @@ namespace Nuvio.ViewModels
         private readonly CoreDispatcher _dispatcher;
         private readonly ResourceLoader _strings = ResourceLoader.GetForViewIndependentUse("Resources");
         private readonly DispatcherTimer _progressRefreshTimer;
+        // AddonsChanged can be raised from background continuations, so the coalescing
+        // state below is only touched under this gate.
+        private readonly object _addonsReloadGate = new object();
+        private int _addonsReloadGeneration;
+        private bool _addonsReloadPending;
+        private bool _addonsReloadRunning;
+        // Set by periodic (non-important) progress saves during playback instead of
+        // rebuilding the hidden Continue Watching row after every save; cleared by
+        // the next actual refresh (important save, full load, or RefreshContinueIfDirty).
+        private bool _continueDirty;
         private int _loadGeneration;
         private int _heroIndex;
         private bool _isEmpty;
@@ -274,14 +287,92 @@ namespace Nuvio.ViewModels
 
         private void OnAddonsChanged(object sender, AddonsChangedEventArgs e)
         {
-            var _ = LoadAsync();
+            // Coalesce bursts (stale-manifest refresh raises this once per addon) into
+            // a single reload after a quiet period, instead of one full LoadAsync each.
+            lock (_addonsReloadGate)
+            {
+                _addonsReloadPending = true;
+                _addonsReloadGeneration++;
+                if (_addonsReloadRunning) return;
+                _addonsReloadRunning = true;
+            }
+            var _ = ReloadAfterAddonsQuietAsync();
+        }
+
+        private async Task ReloadAfterAddonsQuietAsync()
+        {
+            try
+            {
+                while (true)
+                {
+                    int generation;
+                    lock (_addonsReloadGate) { generation = _addonsReloadGeneration; }
+                    await Task.Delay(AddonsReloadDebounceMs).ConfigureAwait(false);
+                    lock (_addonsReloadGate)
+                    {
+                        // Another event arrived during the quiet period: restart it so
+                        // the whole burst still collapses into one reload.
+                        if (generation != _addonsReloadGeneration) continue;
+                        _addonsReloadPending = false;
+                    }
+                    await LoadAsync().ConfigureAwait(false);
+                    lock (_addonsReloadGate)
+                    {
+                        // Events that arrived during the load set Pending again and are
+                        // not lost: loop for one more debounced reload. Clearing
+                        // Running in the same lock as the Pending check means an event
+                        // landing right after starts a fresh loop instead of being
+                        // absorbed by this one on its way out.
+                        if (!_addonsReloadPending)
+                        {
+                            _addonsReloadRunning = false;
+                            return;
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Error("Coalesced addons reload failed", ex);
+                bool restart;
+                lock (_addonsReloadGate)
+                {
+                    restart = _addonsReloadPending;
+                    _addonsReloadRunning = restart;
+                }
+                if (restart)
+                {
+                    var _ = ReloadAfterAddonsQuietAsync();
+                }
+            }
         }
 
         private void OnProgressChanged(object sender, ProgressChangedEventArgs e)
         {
-            // Progress is saved every few seconds during playback; refresh once playback is over.
+            _continueDirty = true;
+            // A periodic save during playback (Entry set, not Important) only marks
+            // Continue Watching dirty: rebuilding the hidden row ~500ms after every
+            // 5s save was pure churn. The pause/stop/finish save is Important and
+            // still refreshes as before, so the row is fresh on return to Home.
+            // Non-save changes (dismiss/remove/replace/reload carry no Entry) keep
+            // the old immediate refresh — dismiss happens on visible Home.
+            if (e != null && e.Entry != null && !e.Important) return;
             _progressRefreshTimer.Stop();
             _progressRefreshTimer.Start();
+        }
+
+        /// <summary>
+        /// Refreshes Continue Watching if periodic playback saves marked it dirty.
+        /// Cheap no-op when clean; safe to call on every arrival at Home. The view
+        /// model cannot see page visibility, so HomePage should call this from
+        /// OnNavigatedTo (the Important pause/stop/finish save already covers the
+        /// normal return path; this covers any exit that skipped one).
+        /// </summary>
+        public void RefreshContinueIfDirty()
+        {
+            if (!_continueDirty) return;
+            _progressRefreshTimer.Stop();
+            var _ = RefreshContinueAsync();
         }
 
         private async void OnProgressRefreshTick(object sender, object e)
@@ -331,6 +422,8 @@ namespace Nuvio.ViewModels
                 }).ConfigureAwait(false);
                 if (empty)
                 {
+                    // ContinueItems was cleared above, so nothing is left stale.
+                    _continueDirty = false;
                     await RunOnUi(() => { IsLoading = false; }).ConfigureAwait(false);
                     return;
                 }
@@ -339,6 +432,9 @@ namespace Nuvio.ViewModels
                     await LoadHeroAsync(catalogs, generation).ConfigureAwait(false);
                 }
                 if (generation != _loadGeneration) return;
+                // Clear right before the rebuild reads progress: earlier saves are
+                // included in it, later saves re-mark dirty instead of being lost.
+                _continueDirty = false;
                 await LoadContinueAsync(generation).ConfigureAwait(false);
                 if (generation != _loadGeneration) return;
                 var rows = new List<CatalogRowViewModel>();
@@ -427,6 +523,9 @@ namespace Nuvio.ViewModels
 
         public async Task RefreshContinueAsync()
         {
+            // Clear before reading entries: a save landing mid-refresh re-marks
+            // dirty instead of being silently absorbed by this rebuild.
+            _continueDirty = false;
             var generation = _loadGeneration;
             await LoadContinueAsync(generation).ConfigureAwait(false);
             // OnContinueRefreshed touches UI (GridView containers, Focus): raise on the

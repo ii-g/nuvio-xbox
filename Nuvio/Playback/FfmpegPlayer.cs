@@ -52,6 +52,22 @@ namespace Nuvio.Playback
         // generation, so the guard is per generation, not per open.
         private long _retriedFromZero416Generation = -1;
         private long _lastPositionEventTicks;
+        // Buffering-progress coalescing (stutter audit finding 10):
+        // BufferingProgressChanged had no dedup or throttle, so every
+        // raw event allocated a payload and hopped to the UI thread for
+        // an int percent the page mostly does not display. Events are
+        // deduped to that int percent (PlayerService rounds the payload
+        // to int anyway, so the page-visible value is unchanged) and
+        // throttled to 250ms, latest value wins in
+        // _pendingBufferingPercent. The pending value is flushed on
+        // every state transition and on BufferingEnded, and the 0/100
+        // edges and jumps of 10+ points always send immediately, so
+        // buffering-complete is never dropped. The lock is only held
+        // for the field checks, never while raising.
+        private readonly object _bufferingGateLock = new object();
+        private int _lastBufferingPercentSent = -1;
+        private int _pendingBufferingPercent = -1;
+        private long _lastBufferingSentTicks;
         private long _lastHeartbeatTicks;
         private long _positionChangedSinceHeartbeat;
         private long _lastPositionChangedTicks;
@@ -255,6 +271,7 @@ namespace Nuvio.Playback
             _pausedKickElapsedSeconds = 0;
             _slowKickDone = 0;
             _slowKickOutcomePending = false;
+            ResetBufferingGate();
             InvalidateRateBaseline();
             if (_view == null)
             {
@@ -888,6 +905,7 @@ namespace Nuvio.Playback
             _playWhenOpened = false;
             if (_view != null) SetViewOpacity(0);
             ReleaseMediaPlayer();
+            ClearPendingBuffering();
             RaiseState("stopped", null);
             Log.Write("FFmpeg Stop done (gen=" + killedGeneration + " took=" + Math.Round((DateTime.UtcNow - stopStarted).TotalMilliseconds) + "ms)");
         }
@@ -1373,13 +1391,26 @@ namespace Nuvio.Playback
                 RaiseState("playing", null);
                 // BufferingProgress rarely reaches 100% while streaming,
                 // so tell the page buffering is complete once we are playing.
-                var bufferingPayload = new JsonObject();
-                bufferingPayload.SetNamedValue("percent", JsonValue.CreateNumberValue(100));
-                Raise("player.buffering", bufferingPayload);
+                // Marking 100 as sent also supersedes any pending percent
+                // and dedups later raw 100% events against it.
+                MarkBufferingSent(100);
+                RaiseBufferingPercent(100);
             }
-            else if (sender.PlaybackState == MediaPlaybackState.Buffering) RaiseState("buffering", null);
-            else if (sender.PlaybackState == MediaPlaybackState.Paused) RaiseState("paused", null);
-            else RaiseState("stopped", null);
+            else if (sender.PlaybackState == MediaPlaybackState.Buffering)
+            {
+                FlushPendingBuffering();
+                RaiseState("buffering", null);
+            }
+            else if (sender.PlaybackState == MediaPlaybackState.Paused)
+            {
+                FlushPendingBuffering();
+                RaiseState("paused", null);
+            }
+            else
+            {
+                FlushPendingBuffering();
+                RaiseState("stopped", null);
+            }
         }
         private void OnPositionChanged(MediaPlaybackSession sender, object args)
         {
@@ -1738,15 +1769,88 @@ namespace Nuvio.Playback
         {
             if (_disposed || _openFailed) return;
             Log.Write("FFmpeg buffering ended at " + Math.Round(_lastPositionSeconds) + "s");
+            FlushPendingBuffering();
         }
         private void OnBufferingProgressChanged(MediaPlaybackSession sender, object args)
         {
+            var percent = (int)Math.Round(Math.Max(0, Math.Min(100, sender.BufferingProgress * 100)));
+            var nowTicks = DateTime.UtcNow.Ticks;
+            lock (_bufferingGateLock)
+            {
+                if (percent == _lastBufferingPercentSent)
+                {
+                    _pendingBufferingPercent = -1;
+                    return;
+                }
+                if (percent != 0 && percent != 100 &&
+                    Math.Abs(percent - _lastBufferingPercentSent) < 10 &&
+                    nowTicks - _lastBufferingSentTicks < TimeSpan.TicksPerMillisecond * 250)
+                {
+                    // Latest wins; flushed on the next state transition
+                    // or BufferingEnded (see _bufferingGateLock).
+                    _pendingBufferingPercent = percent;
+                    return;
+                }
+                _lastBufferingPercentSent = percent;
+                _pendingBufferingPercent = -1;
+                _lastBufferingSentTicks = nowTicks;
+            }
+            RaiseBufferingPercent(percent);
+        }
+
+        private void RaiseBufferingPercent(int percent)
+        {
             var payload = new JsonObject();
-            payload.SetNamedValue("percent", JsonValue.CreateNumberValue(Math.Max(0, Math.Min(100, sender.BufferingProgress * 100))));
+            payload.SetNamedValue("percent", JsonValue.CreateNumberValue(percent));
             Raise("player.buffering", payload);
+        }
+
+        // Sends the latest coalesced percent, if any, so a transition
+        // never leaves the page showing a stale buffering value.
+        private void FlushPendingBuffering()
+        {
+            int pending;
+            lock (_bufferingGateLock)
+            {
+                pending = _pendingBufferingPercent;
+                _pendingBufferingPercent = -1;
+                if (pending < 0 || pending == _lastBufferingPercentSent) return;
+                _lastBufferingPercentSent = pending;
+                _lastBufferingSentTicks = DateTime.UtcNow.Ticks;
+            }
+            RaiseBufferingPercent(pending);
+        }
+
+        private void MarkBufferingSent(int percent)
+        {
+            lock (_bufferingGateLock)
+            {
+                _lastBufferingPercentSent = percent;
+                _pendingBufferingPercent = -1;
+                _lastBufferingSentTicks = DateTime.UtcNow.Ticks;
+            }
+        }
+
+        private void ClearPendingBuffering()
+        {
+            lock (_bufferingGateLock)
+            {
+                _pendingBufferingPercent = -1;
+            }
+        }
+
+        private void ResetBufferingGate()
+        {
+            lock (_bufferingGateLock)
+            {
+                _lastBufferingPercentSent = -1;
+                _pendingBufferingPercent = -1;
+                _lastBufferingSentTicks = 0;
+            }
         }
         private void OnMediaEnded(MediaPlayer sender, object args)
         {
+            ClearPendingBuffering();
             _playWhenOpened = false;
             if (_view != null) SetViewOpacity(0);
             ClearCurrentSource();
@@ -1754,6 +1858,7 @@ namespace Nuvio.Playback
         }
         private void OnMediaFailed(MediaPlayer sender, MediaPlayerFailedEventArgs args)
         {
+            ClearPendingBuffering();
             var message = string.IsNullOrWhiteSpace(args.ErrorMessage) ? "FFmpeg could not play this media." : args.ErrorMessage;
             _lastErrorKind = args.Error.ToString();
             try { _lastPositionSeconds = Math.Max(0, sender.PlaybackSession.Position.TotalSeconds); }

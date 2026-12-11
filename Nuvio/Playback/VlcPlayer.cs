@@ -207,6 +207,28 @@ namespace Nuvio.Playback
         private bool _unavailable;
         private bool _disposed;
 
+        // Engine-thread event coalescing (stutter audit finding 10): raw
+        // TimeChanged/Buffering callbacks are throttled/deduped here, on
+        // the VLC callback thread, BEFORE PostFromVlc hops to the UI
+        // thread, so a high raw event rate cannot fill the dispatcher
+        // queue with callbacks the UI-side gates would only drop. The
+        // lock is only ever held for the field checks below, never while
+        // posting, so a VLC callback can never block on UI work through
+        // it. The load seq is part of the claim state: a late event from
+        // a superseded load can at worst cause one extra post for the
+        // current load, never suppress its events (PostFromVlc still
+        // drops the stale event itself by seq/epoch on the UI thread).
+        private readonly object _eventCoalesceLock = new object();
+        private long _lastTimePostTicks;
+        private long _lastTimePostSeq = -1;
+        private int _lastBufferingPostPercent = -1;
+        private long _lastBufferingPostSeq = -1;
+        // Slightly under the UI-side 250ms TimeReportInterval so the UI
+        // gate stays the one that sets the 4/s emission rate and a post
+        // is never dropped by both gates in turn (which would stretch
+        // the gap to ~500ms); this gate only caps dispatcher posts.
+        private static readonly TimeSpan TimePostInterval = TimeSpan.FromMilliseconds(200);
+
         // Shared between VLC callback threads, the worker and the UI thread.
         private long _workerLoadSeq;
         private long _lastTimeMs;
@@ -1097,6 +1119,7 @@ namespace Nuvio.Playback
             _readySent = false;
             _durationSent = false;
             _lastBufferingPercent = -1;
+            ResetEventCoalescing();
             _vlcBuffering = false;
             VideoVisibleChanged?.Invoke(false);
         }
@@ -1835,19 +1858,42 @@ namespace Nuvio.Playback
         private void Subscribe(MediaPlayer mediaPlayer)
         {
             mediaPlayer.Opening += (s, e) => QueueFromVlc(OnOpening);
-            mediaPlayer.Playing += (s, e) => QueueFromVlc(OnPlaying);
-            mediaPlayer.Paused += (s, e) => PostFromVlc(seq => OnPaused());
+            mediaPlayer.Playing += (s, e) =>
+            {
+                // First time report after (re)starting playback must not
+                // wait out a throttle window from before the transition.
+                ResetTimePostGate();
+                QueueFromVlc(OnPlaying);
+            };
+            mediaPlayer.Paused += (s, e) =>
+            {
+                ResetTimePostGate();
+                PostFromVlc(seq => OnPaused());
+            };
             mediaPlayer.Stopped += (s, e) => QueueFromVlc(OnStopped);
             mediaPlayer.Buffering += (s, e) =>
             {
                 var cache = e.Cache;
-                PostFromVlc(seq => OnBuffering(cache));
+                // Dedup to the int percent the UI would compute, before
+                // the hop. A changed percent (including the final 100)
+                // always posts; only exact repeats are dropped, which
+                // OnBuffering would have dropped on the UI thread anyway.
+                if (TryClaimBufferingPost((int)Math.Round(cache)))
+                {
+                    PostFromVlc(seq => OnBuffering(cache));
+                }
             };
             mediaPlayer.TimeChanged += (s, e) =>
             {
                 var time = e.Time;
+                // _lastTimeMs always tracks the raw value (watchdog,
+                // reconnect and the pause/end flush below read it); only
+                // the UI post is coalesced, latest posted value wins.
                 Interlocked.Exchange(ref _lastTimeMs, time);
-                PostFromVlc(seq => OnTimeChanged(time));
+                if (TryClaimTimePost())
+                {
+                    PostFromVlc(seq => OnTimeChanged(time));
+                }
             };
             mediaPlayer.LengthChanged += (s, e) =>
             {
@@ -1867,6 +1913,63 @@ namespace Nuvio.Playback
             mediaPlayer.ESSelected += (s, e) => QueueTrackRefresh();
             mediaPlayer.EndReached += (s, e) => QueueFromVlc(OnEndReached);
             mediaPlayer.EncounteredError += (s, e) => QueueFromVlc(OnEncounteredError);
+        }
+
+        // VLC callback thread. True at most once per TimePostInterval
+        // per load; see _eventCoalesceLock.
+        private bool TryClaimTimePost()
+        {
+            var seq = Interlocked.Read(ref _workerLoadSeq);
+            var nowTicks = DateTime.UtcNow.Ticks;
+            lock (_eventCoalesceLock)
+            {
+                if (seq == _lastTimePostSeq && nowTicks - _lastTimePostTicks < TimePostInterval.Ticks)
+                {
+                    return false;
+                }
+                _lastTimePostSeq = seq;
+                _lastTimePostTicks = nowTicks;
+                return true;
+            }
+        }
+
+        // VLC callback thread. True when the int percent changed since
+        // the last post for this load; see _eventCoalesceLock.
+        private bool TryClaimBufferingPost(int percent)
+        {
+            var seq = Interlocked.Read(ref _workerLoadSeq);
+            lock (_eventCoalesceLock)
+            {
+                if (seq == _lastBufferingPostSeq && percent == _lastBufferingPostPercent)
+                {
+                    return false;
+                }
+                _lastBufferingPostSeq = seq;
+                _lastBufferingPostPercent = percent;
+                return true;
+            }
+        }
+
+        private void ResetTimePostGate()
+        {
+            lock (_eventCoalesceLock)
+            {
+                _lastTimePostTicks = 0;
+                _lastTimePostSeq = -1;
+            }
+        }
+
+        // UI thread (BeginTransition). A new load starts with clean
+        // coalescing state, matching _lastBufferingPercent's reset there.
+        private void ResetEventCoalescing()
+        {
+            lock (_eventCoalesceLock)
+            {
+                _lastTimePostTicks = 0;
+                _lastTimePostSeq = -1;
+                _lastBufferingPostPercent = -1;
+                _lastBufferingPostSeq = -1;
+            }
         }
 
         // Worker. VLC's state line for the open: before this, a VLC load
@@ -1977,6 +2080,10 @@ namespace Nuvio.Playback
         private void OnPaused()
         {
             Log.Write("VLC paused at " + Math.Round(Interlocked.Read(ref _lastTimeMs) / 1000.0) + "s");
+            // Flush the final position before the state change: the last
+            // TimeChanged may have been coalesced away on the engine
+            // thread, and the page saves progress from this time on pause.
+            OnTimeChanged(Interlocked.Read(ref _lastTimeMs), force: true);
             RaiseState("paused", null);
         }
 
@@ -2031,6 +2138,12 @@ namespace Nuvio.Playback
             {
                 if (seq == _loadSeq)
                 {
+                    // Final position before the end event (see OnPaused);
+                    // a load that never played has no position to flush.
+                    if (_hasPlayed)
+                    {
+                        OnTimeChanged(Interlocked.Read(ref _lastTimeMs), force: true);
+                    }
                     RaiseEnded(failedToOpen ? "error" : "eof", failedToOpen ? PlaybackErrorMessage : null);
                 }
             });
@@ -2051,6 +2164,10 @@ namespace Nuvio.Playback
             {
                 if (seq == _loadSeq)
                 {
+                    if (_hasPlayed)
+                    {
+                        OnTimeChanged(Interlocked.Read(ref _lastTimeMs), force: true);
+                    }
                     RaiseEnded("error", PlaybackErrorMessage);
                 }
             });
@@ -2258,10 +2375,13 @@ namespace Nuvio.Playback
             Raise("player.duration", payload);
         }
 
-        private void OnTimeChanged(long timeMs)
+        // UI thread. force bypasses the 250ms gate for the final
+        // position flushed on pause/end/error, so coalescing on the
+        // engine thread can never drop it.
+        private void OnTimeChanged(long timeMs, bool force = false)
         {
             var now = DateTime.UtcNow;
-            if (now - _lastTimeReport < TimeReportInterval)
+            if (!force && now - _lastTimeReport < TimeReportInterval)
             {
                 return;
             }

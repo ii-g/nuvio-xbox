@@ -450,7 +450,7 @@
                         <GridView x:Name="EpisodesGridView" ItemsSource="{Binding Episodes}" ItemTemplate="{StaticResource EpisodeCardTemplate}" ItemContainerStyle="{StaticResource EpisodeGridViewItemStyle}" IsItemClickEnabled="True" SelectionMode="None" ItemClick="EpisodesGridView_ItemClick" Padding="{Binding FlowDirection, RelativeSource={RelativeSource Mode=Self}, Converter={StaticResource FlowDirectionToThicknessConverter}, ConverterParameter=detailsRowHeader}" ScrollViewer.HorizontalScrollBarVisibility="Hidden" ScrollViewer.VerticalScrollBarVisibility="Disabled" ScrollViewer.HorizontalScrollMode="Enabled" ScrollViewer.VerticalScrollMode="Disabled">
                             <GridView.ItemsPanel>
                                 <ItemsPanelTemplate>
-                                    <ItemsStackPanel Orientation="Horizontal"/>
+                                    <ItemsStackPanel Orientation="Horizontal" CacheLength="0.5"/>
                                 </ItemsPanelTemplate>
                             </GridView.ItemsPanel>
                         </GridView>
@@ -478,7 +478,7 @@
                         <GridView x:Name="CastGridView" ItemsSource="{Binding CastItems}" ItemTemplate="{StaticResource CastCardTemplate}" ItemContainerStyle="{StaticResource CastGridViewItemStyle}" SelectionMode="None" IsItemClickEnabled="False" Padding="{Binding FlowDirection, RelativeSource={RelativeSource Mode=Self}, Converter={StaticResource FlowDirectionToThicknessConverter}, ConverterParameter=detailsRowHeader}" ScrollViewer.HorizontalScrollBarVisibility="Hidden" ScrollViewer.VerticalScrollBarVisibility="Disabled" ScrollViewer.HorizontalScrollMode="Enabled" ScrollViewer.VerticalScrollMode="Disabled">
                             <GridView.ItemsPanel>
                                 <ItemsPanelTemplate>
-                                    <ItemsStackPanel Orientation="Horizontal"/>
+                                    <ItemsStackPanel Orientation="Horizontal" CacheLength="0.5"/>
                                 </ItemsPanelTemplate>
                             </GridView.ItemsPanel>
                         </GridView>
@@ -497,7 +497,7 @@
                         <GridView x:Name="SimilarGridView" ItemsSource="{Binding SimilarItems}" ItemTemplate="{StaticResource PosterCardTemplate}" ItemContainerStyle="{StaticResource CardGridViewItemStyle}" IsItemClickEnabled="True" SelectionMode="None" ItemClick="SimilarGridView_ItemClick" Padding="{Binding FlowDirection, RelativeSource={RelativeSource Mode=Self}, Converter={StaticResource FlowDirectionToThicknessConverter}, ConverterParameter=detailsRowHeader}" ScrollViewer.HorizontalScrollBarVisibility="Hidden" ScrollViewer.VerticalScrollBarVisibility="Disabled" ScrollViewer.HorizontalScrollMode="Enabled" ScrollViewer.VerticalScrollMode="Disabled">
                             <GridView.ItemsPanel>
                                 <ItemsPanelTemplate>
-                                    <ItemsStackPanel Orientation="Horizontal"/>
+                                    <ItemsStackPanel Orientation="Horizontal" CacheLength="0.5"/>
                                 </ItemsPanelTemplate>
                             </GridView.ItemsPanel>
                         </GridView>

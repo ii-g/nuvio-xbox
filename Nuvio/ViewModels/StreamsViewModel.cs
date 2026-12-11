@@ -82,6 +82,24 @@ namespace Nuvio.ViewModels
         private readonly List<StreamEntry> _entries = new List<StreamEntry>();
         private List<AddonStreamState> _addonStates = new List<AddonStreamState>();
 
+        // Derived-list cache (stutter audit finding 9): the computed
+        // getters below used to re-filter/re-sort/rebuild on every
+        // access, and RaiseDerivedChanged raises ~9 of them per addon
+        // arrival, so one arrival recomputed the visible list 6-8
+        // times on the UI thread. Each list is now computed once per
+        // change batch and reused until the next batch invalidates it
+        // in RaiseDerivedChanged. Every mutation of _entries,
+        // _addonStates or _filter is followed synchronously by
+        // RaiseDerivedChanged on the UI thread (LoadAddonAsync,
+        // LoadStreamsAsync, SetFilter, PlayTorrentAsync), and the
+        // getters are only read on the UI thread (bindings, page
+        // render), so no locking is needed and the cached results are
+        // exactly what the uncached getters returned for that batch.
+        private List<StreamEntry> _cachedVisibleEntries;
+        private List<StreamFilterChip> _cachedFilterChips;
+        private List<StreamStatusLine> _cachedStatusLines;
+        private List<StreamRowItem> _cachedVisibleRows;
+
         /// <summary>Debrid service (M6), set by the page from MainPage.Current.Debrid. Null until M6 lands.</summary>
         public DebridService Debrid { get; set; }
 
@@ -145,10 +163,14 @@ namespace Nuvio.ViewModels
         /// <summary>Entries the list shows: playable-only unless showUnsupportedStreams, then the filter, then streamSort.</summary>
         public List<StreamEntry> VisibleEntries
         {
-            get { return ComputeVisibleEntries(); }
+            get
+            {
+                if (_cachedVisibleEntries == null) _cachedVisibleEntries = ComputeVisibleEntries();
+                return _cachedVisibleEntries;
+            }
         }
 
-        public bool HasVisibleEntries { get { return ComputeVisibleEntries().Count > 0; } }
+        public bool HasVisibleEntries { get { return VisibleEntries.Count > 0; } }
 
         /// <summary>Centered spinner: no visible rows yet and addons still loading.</summary>
         public bool ShowEmptyLoading { get { return !HasVisibleEntries && IsLoadingStreams; } }
@@ -181,12 +203,20 @@ namespace Nuvio.ViewModels
 
         public List<StreamFilterChip> FilterChips
         {
-            get { return ComputeFilterChips(); }
+            get
+            {
+                if (_cachedFilterChips == null) _cachedFilterChips = ComputeFilterChips();
+                return _cachedFilterChips;
+            }
         }
 
         public List<StreamStatusLine> StatusLines
         {
-            get { return ComputeStatusLines(); }
+            get
+            {
+                if (_cachedStatusLines == null) _cachedStatusLines = ComputeStatusLines();
+                return _cachedStatusLines;
+            }
         }
 
         /// <summary>Rows for the page's ListView, built from VisibleEntries.</summary>
@@ -194,12 +224,16 @@ namespace Nuvio.ViewModels
         {
             get
             {
-                var rows = new List<StreamRowItem>();
-                foreach (var entry in ComputeVisibleEntries())
+                if (_cachedVisibleRows == null)
                 {
-                    rows.Add(BuildRow(entry));
+                    var rows = new List<StreamRowItem>();
+                    foreach (var entry in VisibleEntries)
+                    {
+                        rows.Add(BuildRow(entry));
+                    }
+                    _cachedVisibleRows = rows;
                 }
-                return rows;
+                return _cachedVisibleRows;
             }
         }
 
@@ -592,6 +626,13 @@ namespace Nuvio.ViewModels
 
         private void RaiseDerivedChanged()
         {
+            // Single invalidation for the whole change batch: the first
+            // getter read after this (binding or page render) recomputes
+            // each list once, the rest of the batch reuses the cache.
+            _cachedVisibleEntries = null;
+            _cachedFilterChips = null;
+            _cachedStatusLines = null;
+            _cachedVisibleRows = null;
             RaisePropertyChanged(nameof(IsLoadingStreams));
             RaisePropertyChanged(nameof(VisibleEntries));
             RaisePropertyChanged(nameof(HasVisibleEntries));

@@ -48,11 +48,19 @@ namespace Nuvio.Views
         // already shown costs nothing on refocus; a newer focus wins over a
         // still-loading older one via _backgroundGeneration.
         private static readonly HttpClient BackgroundHttpClient = CreateBackgroundHttpClient();
+        // Cache and LRU order are only touched on the UI thread: the
+        // download/decode/blur run off-thread and hand back raw pixels, and
+        // the WriteableBitmap is created and cached after the await resumes
+        // on the UI thread (see OnBackgroundDebounceTick).
         private readonly Dictionary<string, WriteableBitmap> _backgroundArtCache = new Dictionary<string, WriteableBitmap>();
+        private readonly LinkedList<string> _backgroundArtOrder = new LinkedList<string>();
+        private readonly DispatcherTimer _backgroundTimer;
         private Image _backgroundFront;
         private Storyboard _backgroundStoryboard;
         private string _backgroundUrl;
+        private string _backgroundPendingUrl;
         private int _backgroundGeneration;
+        private const int BackgroundDebounceMs = 350;
         private const int BackgroundDecodeWidth = 48;
         private const int BackgroundDecodeHeight = 72;
         private const int BackgroundBlurRadius = 8;
@@ -89,6 +97,8 @@ namespace Nuvio.Views
             Loaded += (s, e) => ApplyFlowDirection(AppSettings.EffectiveIsRightToLeft());
             _debounceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(DebounceMs) };
             _debounceTimer.Tick += OnDebounceTick;
+            _backgroundTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(BackgroundDebounceMs) };
+            _backgroundTimer.Tick += OnBackgroundDebounceTick;
             _viewModel.SearchCompleted += OnSearchCompleted;
             _viewModel.PropertyChanged += OnViewModelPropertyChanged;
             SearchBox.TextChanged += OnSearchBoxTextChanged;
@@ -428,8 +438,11 @@ namespace Nuvio.Views
         /// focused result card shows its poster art (blurred) behind the page;
         /// focus anywhere else keeps the last art so typing in the search box
         /// does not flicker the background; the empty hero resets to the dark
-        /// default (see UpdateEmptyHero).</summary>
-        private async void UpdateDynamicBackground(DependencyObject focused)
+        /// default (see UpdateEmptyHero). Uncached art is debounced 350 ms,
+        /// like Home's backdrop, so a held D-pad (110 ms repeat) does not
+        /// launch a download + decode + blur per card passed; cached art
+        /// costs none of that and still shows at once.</summary>
+        private void UpdateDynamicBackground(DependencyObject focused)
         {
             var item = FocusScrollHelper.FindAncestorGridViewItem(focused);
             var card = item != null ? item.Content as CatalogCardItem : null;
@@ -437,65 +450,109 @@ namespace Nuvio.Views
             if (string.IsNullOrEmpty(url)) return;
             if (url == _backgroundUrl) return;
             _backgroundUrl = url;
-            var generation = ++_backgroundGeneration;
-            WriteableBitmap art;
+            // A newer focus wins over a still-loading older one, exactly as
+            // before the debounce: bump the generation at schedule time, not
+            // when the timer fires, so an in-flight load is already stale.
+            ++_backgroundGeneration;
+            WriteableBitmap cached;
+            if (TryGetCachedBackgroundArt(url, out cached))
+            {
+                _backgroundTimer.Stop();
+                _backgroundPendingUrl = null;
+                ShowBackgroundArt(cached);
+                return;
+            }
+            _backgroundPendingUrl = url;
+            _backgroundTimer.Stop();
+            _backgroundTimer.Start();
+        }
+
+        private async void OnBackgroundDebounceTick(object sender, object e)
+        {
+            _backgroundTimer.Stop();
+            var url = _backgroundPendingUrl;
+            _backgroundPendingUrl = null;
+            if (string.IsNullOrEmpty(url) || url != _backgroundUrl) return;
+            var generation = _backgroundGeneration;
+            byte[] pixels;
             try
             {
-                art = await GetBackgroundArtAsync(url);
+                pixels = await GetBackgroundPixelsAsync(url);
             }
             catch (Exception)
             {
                 return;
             }
             if (generation != _backgroundGeneration) return;
-            if (art == null) return;
+            if (pixels == null) return;
+            // Back on the UI thread (the await above captures it): only the
+            // bitmap creation, cache insert and display happen here.
+            var art = CreateBackgroundBitmap(pixels);
+            CacheBackgroundArt(url, art);
             ShowBackgroundArt(art);
         }
 
-        /// <summary>Returns the blurred art for a poster URL, from the cache when
-        /// available. The bytes come through the platform HTTP stack, so a poster
-        /// the card already loaded is normally served from its cache, not the
-        /// network; the decode runs at 48x72 and the blur over 3,456 pixels, so a
-        /// focus move costs almost nothing on Series S.</summary>
-        private async Task<WriteableBitmap> GetBackgroundArtAsync(string url)
+        /// <summary>Downloads a poster and returns its blurred 48x72 pixels.
+        /// The bytes come through the platform HTTP stack, so a poster the
+        /// card already loaded is normally served from its cache, not the
+        /// network. Every await leaves the UI thread, so the download, the
+        /// decode and the blur never compete with navigation.</summary>
+        private async Task<byte[]> GetBackgroundPixelsAsync(string url)
         {
-            WriteableBitmap cached;
-            if (_backgroundArtCache.TryGetValue(url, out cached)) return cached;
             byte[] bytes;
             try
             {
-                bytes = await BackgroundHttpClient.GetByteArrayAsync(new Uri(url));
+                bytes = await BackgroundHttpClient.GetByteArrayAsync(new Uri(url)).ConfigureAwait(false);
             }
             catch (Exception)
             {
                 return null;
             }
-            WriteableBitmap art;
             try
             {
-                art = await DecodeAndBlurAsync(bytes);
+                return await DecodeAndBlurAsync(bytes).ConfigureAwait(false);
             }
             catch (Exception)
             {
                 return null;
             }
-            if (art == null) return null;
-            if (_backgroundArtCache.Count >= BackgroundCacheLimit) _backgroundArtCache.Clear();
-            _backgroundArtCache[url] = art;
-            return art;
         }
 
-        /// <summary>Decodes image bytes at 48x72 and box-blurs them into a
-        /// WriteableBitmap for the background layer. The tiny size is the whole
+        private bool TryGetCachedBackgroundArt(string url, out WriteableBitmap art)
+        {
+            if (!_backgroundArtCache.TryGetValue(url, out art)) return false;
+            _backgroundArtOrder.Remove(url);
+            _backgroundArtOrder.AddLast(url);
+            return true;
+        }
+
+        private void CacheBackgroundArt(string url, WriteableBitmap art)
+        {
+            // LRU eviction of the single oldest entry, instead of clearing
+            // the whole cache (which guaranteed a re-fetch storm every 24).
+            if (!_backgroundArtCache.ContainsKey(url))
+            {
+                while (_backgroundArtCache.Count >= BackgroundCacheLimit && _backgroundArtOrder.First != null)
+                {
+                    _backgroundArtCache.Remove(_backgroundArtOrder.First.Value);
+                    _backgroundArtOrder.RemoveFirst();
+                }
+                _backgroundArtOrder.AddLast(url);
+            }
+            _backgroundArtCache[url] = art;
+        }
+
+        /// <summary>Decodes image bytes at 48x72 and box-blurs them, returning
+        /// the raw pixels. Runs off the UI thread; the tiny size is the whole
         /// performance story: the blur is ~120k pixel ops and the texture is
         /// 14 KB, so the GPU just draws one stretched quad.</summary>
-        private async Task<WriteableBitmap> DecodeAndBlurAsync(byte[] bytes)
+        private async Task<byte[]> DecodeAndBlurAsync(byte[] bytes)
         {
             using (var stream = new InMemoryRandomAccessStream())
             {
-                await stream.WriteAsync(bytes.AsBuffer());
+                await stream.WriteAsync(bytes.AsBuffer()).AsTask().ConfigureAwait(false);
                 stream.Seek(0);
-                var decoder = await BitmapDecoder.CreateAsync(stream);
+                var decoder = await BitmapDecoder.CreateAsync(stream).AsTask().ConfigureAwait(false);
                 var transform = new BitmapTransform
                 {
                     ScaledWidth = BackgroundDecodeWidth,
@@ -505,17 +562,23 @@ namespace Nuvio.Views
                 var pixelData = await decoder.GetPixelDataAsync(
                     BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied,
                     transform, ExifOrientationMode.IgnoreExifOrientation,
-                    ColorManagementMode.DoNotColorManage);
+                    ColorManagementMode.DoNotColorManage).AsTask().ConfigureAwait(false);
                 var pixels = pixelData.DetachPixelData();
-                var blurred = BoxBlur(pixels, BackgroundDecodeWidth, BackgroundDecodeHeight, BackgroundBlurRadius);
-                var bitmap = new WriteableBitmap(BackgroundDecodeWidth, BackgroundDecodeHeight);
-                using (var pixelStream = bitmap.PixelBuffer.AsStream())
-                {
-                    await pixelStream.WriteAsync(blurred, 0, blurred.Length);
-                }
-                bitmap.Invalidate();
-                return bitmap;
+                return BoxBlur(pixels, BackgroundDecodeWidth, BackgroundDecodeHeight, BackgroundBlurRadius);
             }
+        }
+
+        /// <summary>Wraps blurred pixels in a WriteableBitmap. UI thread only
+        /// (XAML object); the 14 KB pixel copy is synchronous.</summary>
+        private static WriteableBitmap CreateBackgroundBitmap(byte[] pixels)
+        {
+            var bitmap = new WriteableBitmap(BackgroundDecodeWidth, BackgroundDecodeHeight);
+            using (var pixelStream = bitmap.PixelBuffer.AsStream())
+            {
+                pixelStream.Write(pixels, 0, pixels.Length);
+            }
+            bitmap.Invalidate();
+            return bitmap;
         }
 
         /// <summary>Separable box blur over BGRA8: a horizontal pass then a vertical
@@ -579,6 +642,13 @@ namespace Nuvio.Views
         /// <summary>Fades the background back to the dark default (art and dim to 0).</summary>
         private void ShowDefaultBackground()
         {
+            // Cancel any debounced/in-flight art so it cannot pop in over
+            // the reset, and forget the shown URL so refocusing that card
+            // afterwards reloads its art instead of matching the stale URL.
+            _backgroundTimer.Stop();
+            _backgroundPendingUrl = null;
+            _backgroundUrl = null;
+            ++_backgroundGeneration;
             var outgoing = _backgroundFront;
             if (outgoing == null && BackgroundDim.Opacity == 0) return;
             _backgroundFront = null;

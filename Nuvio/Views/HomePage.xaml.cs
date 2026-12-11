@@ -97,6 +97,11 @@ namespace Nuvio.Views
             // which calls TryFocusArrival / TryFocusKey on this page — nothing focuses here.
             if (_loadedOnce)
             {
+                // Belt-and-braces: periodic progress saves only mark CW dirty
+                // (no rebuild during playback); important saves already
+                // refreshed it, so this is a no-op unless an exit path
+                // skipped one.
+                _viewModel.RefreshContinueIfDirty();
                 return;
             }
             _loadedOnce = true;
@@ -337,6 +342,15 @@ namespace Nuvio.Views
             // from the hero Details button is untouched — it only runs
             // while focus is on the hero, with the strip collapsed.
             if (MainPage.Current != null && MainPage.Current.IsSidebarExpanded) return;
+            // Skip the advance while the hero is scrolled fully offscreen
+            // (focus deep in the rows): rotating then only costs offscreen
+            // layout, text/glow-mask refresh and a logo decode every 9 s,
+            // and the backdrop does not follow the tick anyway, so the hero
+            // and the backdrop already disagree until focus returns. The
+            // timer keeps ticking, so rotation resumes on the first tick
+            // after the hero is back in view; a partly visible hero (first
+            // row focused) still rotates exactly as before.
+            if (Scroller.VerticalOffset > HeroSection.ActualHeight) return;
             _viewModel.AdvanceHero();
             // No UpdateDots() here: AdvanceHero always changes
             // HeroIndex (it returns early below 2 items), and the
@@ -1077,19 +1091,34 @@ namespace Nuvio.Views
                 if (url != _backdropPendingUrl && url != _backdropCurrentUrl) return;
                 _backdropCurrentUrl = url;
                 FadeImage(back, 0, 1);
-                FadeImage(front, 1, 0);
+                // Release the outgoing layer's decoded surface once it has
+                // faded out, instead of retaining two full-screen bitmaps.
+                // The guard matters when a newer swap reuses this layer as
+                // the incoming one before this fade completes: only clear
+                // while it is still the hidden layer.
+                var outgoing = front;
+                var outgoingSource = outgoing.Source;
+                FadeImage(outgoing, 1, 0, () =>
+                {
+                    var isFront = ReferenceEquals(outgoing, BackdropA) == _backdropFrontIsA;
+                    if (!isFront && ReferenceEquals(outgoing.Source, outgoingSource))
+                    {
+                        outgoing.Source = null;
+                    }
+                });
                 _backdropFrontIsA = !_backdropFrontIsA;
             };
             back.Source = image;
         }
 
-        private static void FadeImage(Image image, double from, double to)
+        private static void FadeImage(Image image, double from, double to, Action completed = null)
         {
             var animation = new DoubleAnimation { From = from, To = to, Duration = TimeSpan.FromMilliseconds(600) };
             Storyboard.SetTarget(animation, image);
             Storyboard.SetTargetProperty(animation, "Opacity");
             var storyboard = new Storyboard();
             storyboard.Children.Add(animation);
+            if (completed != null) storyboard.Completed += (s, args) => completed();
             storyboard.Begin();
         }
 
@@ -1443,6 +1472,18 @@ namespace Nuvio.Views
     /// <summary>Poster/logo URL → BitmapImage with a DecodePixelWidth matched to the poster size (decision D9).</summary>
     internal sealed class PosterImageConverter : Windows.UI.Xaml.Data.IValueConverter
     {
+        // Decoded-poster LRU keyed by (url, decode width): container
+        // recycle/rebind previously created a fresh BitmapImage and
+        // re-decoded the same poster every time. UI-thread only (binding
+        // converters run there), so no locking. Sharing one BitmapImage
+        // as ImageSource across elements is supported; a failed decode
+        // evicts itself so a later rebind retries instead of pinning a
+        // permanently blank image.
+        private const int PosterCacheLimit = 128;
+        private static readonly Dictionary<string, BitmapImage> PosterCache =
+            new Dictionary<string, BitmapImage>();
+        private static readonly LinkedList<string> PosterCacheOrder = new LinkedList<string>();
+
         public object Convert(object value, Type targetType, object parameter, string language)
         {
             var url = value as string;
@@ -1459,11 +1500,36 @@ namespace Nuvio.Views
                 case "logo": width = 398; break;
                 default: width = PosterDecodeWidth(); break;
             }
+            var key = width + "|" + url;
+            BitmapImage cached;
+            if (PosterCache.TryGetValue(key, out cached))
+            {
+                PosterCacheOrder.Remove(key);
+                PosterCacheOrder.AddLast(key);
+                return cached;
+            }
             try
             {
                 var image = new BitmapImage();
                 image.DecodePixelWidth = width;
+                image.ImageFailed += (sender, args) =>
+                {
+                    BitmapImage current;
+                    if (PosterCache.TryGetValue(key, out current) && ReferenceEquals(current, image))
+                    {
+                        PosterCache.Remove(key);
+                        PosterCacheOrder.Remove(key);
+                    }
+                };
                 image.UriSource = uri;
+                PosterCache[key] = image;
+                PosterCacheOrder.AddLast(key);
+                while (PosterCacheOrder.Count > PosterCacheLimit)
+                {
+                    var oldest = PosterCacheOrder.First.Value;
+                    PosterCacheOrder.RemoveFirst();
+                    PosterCache.Remove(oldest);
+                }
                 return image;
             }
             catch (Exception)
