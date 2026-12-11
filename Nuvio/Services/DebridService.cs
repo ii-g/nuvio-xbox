@@ -215,12 +215,7 @@ namespace Nuvio.Services
         {
             var account = DebridAccount();
             if (account == null) throw new DebridError("missing", "Connect a debrid service in Settings to play torrent results.");
-            var fileIdx = stream != null ? stream.FileIdx : null;
-            var key = account.Provider + "|"
-                + (stream != null && stream.InfoHash != null ? stream.InfoHash : string.Empty) + "|"
-                + (fileIdx.HasValue ? fileIdx.Value.ToString(CultureInfo.InvariantCulture) : string.Empty) + "|"
-                + (season.HasValue ? season.Value.ToString(CultureInfo.InvariantCulture) : string.Empty) + "|"
-                + (episode.HasValue ? episode.Value.ToString(CultureInfo.InvariantCulture) : string.Empty);
+            var key = CacheKey(account, stream, season, episode);
             CacheEntry hit = null;
             lock (_cacheSync)
             {
@@ -259,15 +254,52 @@ namespace Nuvio.Services
             return result;
         }
 
-        /// <summary>Resolves a torrent result to a playable link without
-        /// touching the cache at all (no read, no write). Used by the
-        /// expired-link refresh (6.2b): the refresh must re-ask the
+        /// <summary>The 15-minute resolve-cache key for one torrent
+        /// item under one account. Contains the infoHash: never log
+        /// the key itself.</summary>
+        private static string CacheKey(DebridAccount account, StreamItem stream, int? season, int? episode)
+        {
+            var fileIdx = stream != null ? stream.FileIdx : null;
+            return account.Provider + "|"
+                + (stream != null && stream.InfoHash != null ? stream.InfoHash : string.Empty) + "|"
+                + (fileIdx.HasValue ? fileIdx.Value.ToString(CultureInfo.InvariantCulture) : string.Empty) + "|"
+                + (season.HasValue ? season.Value.ToString(CultureInfo.InvariantCulture) : string.Empty) + "|"
+                + (episode.HasValue ? episode.Value.ToString(CultureInfo.InvariantCulture) : string.Empty);
+        }
+
+        /// <summary>Drops the cached resolved link for one torrent
+        /// item (Round A item 1): the expired-link refresh calls this
+        /// for the failed source so the dead link cannot be served
+        /// again from the 15-minute cache by a later normal resolve.
+        /// No-op without a connected account or a cached entry.</summary>
+        public void ForgetCachedResolve(StreamItem stream, int? season, int? episode)
+        {
+            var account = DebridAccount();
+            if (account == null || stream == null || string.IsNullOrEmpty(stream.InfoHash)) return;
+            var key = CacheKey(account, stream, season, episode);
+            bool removed;
+            lock (_cacheSync)
+            {
+                removed = _cache.Remove(key);
+            }
+            if (removed) Log.Write("Dropped cached debrid link for the failed source (" + account.Provider + "); a fresh resolve will re-ask the provider");
+        }
+
+        /// <summary>Resolves a torrent result to a playable link,
+        /// bypassing the cache read. Used by the expired-link refresh
+        /// (6.2b / Round A item 1): the refresh must re-ask the
         /// provider, never serve the cached link that just failed.
+        /// The cached entry for this item is dropped before resolving
+        /// (so even a failed fresh resolve cannot leave the dead link
+        /// servable) and the fresh result is written back, so the
+        /// next normal resolve reuses the new link instead of the
+        /// dead one or another provider round-trip.
         /// Throws DebridError (missing | invalid_key | error).</summary>
         public async Task<DebridResolved> ResolveTorrentFreshAsync(StreamItem stream, int? season, int? episode)
         {
             var account = DebridAccount();
             if (account == null) throw new DebridError("missing", "Connect a debrid service in Settings to play torrent results.");
+            ForgetCachedResolve(stream, season, episode);
             var fileIdx = stream != null ? stream.FileIdx : null;
             var magnet = MagnetFor(stream);
             if (magnet == null) throw new DebridError("error", "This result has no torrent to resolve.");
@@ -279,9 +311,16 @@ namespace Nuvio.Services
                 Episode = episode,
             };
             var apiKey = account.ApiKey.Trim();
-            if (account.Provider == "torbox") return await ResolveTorboxAsync(apiKey, magnet, want).ConfigureAwait(false);
-            if (account.Provider == "realdebrid") return await ResolveRealDebridAsync(apiKey, magnet, want).ConfigureAwait(false);
-            return await ResolvePremiumizeAsync(apiKey, magnet, want).ConfigureAwait(false);
+            DebridResolved result;
+            if (account.Provider == "torbox") result = await ResolveTorboxAsync(apiKey, magnet, want).ConfigureAwait(false);
+            else if (account.Provider == "realdebrid") result = await ResolveRealDebridAsync(apiKey, magnet, want).ConfigureAwait(false);
+            else result = await ResolvePremiumizeAsync(apiKey, magnet, want).ConfigureAwait(false);
+            lock (_cacheSync)
+            {
+                _cache[CacheKey(account, stream, season, episode)] =
+                    new CacheEntry { At = DateTimeOffset.UtcNow, Result = result };
+            }
+            return result;
         }
 
         /// <summary>True only when the cached link is definitively rejected

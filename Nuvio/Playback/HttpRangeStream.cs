@@ -28,6 +28,55 @@ namespace Nuvio.Playback
     }
 
     /// <summary>
+    /// Session memory for hosts that rejected the User-Agent we sent with
+    /// HTTP 428/403 (the NuvioTV lesson: some origins treat a browser-like
+    /// UA as a precondition failure, not a rate limit). Shared by
+    /// HttpRangeStream (FFmpeg/native range reads) and HttpMediaInput
+    /// (VLC), so a host learned on one engine starts with the simple UA
+    /// on the other. Bounded to 64 hosts, oldest evicted first. A host is
+    /// remembered only once the simple-UA retry gets a response that is
+    /// not itself 428/403 — proof the simple UA passed the gate — so a
+    /// dead or expired link cannot poison later streams from the same
+    /// host that need their original UA. Host names only, never URLs.
+    /// </summary>
+    internal static class UserAgentFallback
+    {
+        internal const string SimpleUserAgent = "NuvioPlayer/1.0";
+        private const int MaxRememberedHosts = 64;
+        private static readonly object Sync = new object();
+        private static readonly HashSet<string> Hosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Queue<string> Order = new Queue<string>();
+
+        internal static bool IsUserAgentRejection(int statusCode)
+        {
+            return statusCode == 428 || statusCode == 403;
+        }
+
+        internal static bool IsRemembered(string host)
+        {
+            if (string.IsNullOrEmpty(host)) return false;
+            lock (Sync)
+            {
+                return Hosts.Contains(host);
+            }
+        }
+
+        internal static void Remember(string host)
+        {
+            if (string.IsNullOrEmpty(host)) return;
+            lock (Sync)
+            {
+                if (!Hosts.Add(host)) return;
+                Order.Enqueue(host);
+                while (Hosts.Count > MaxRememberedHosts)
+                {
+                    Hosts.Remove(Order.Dequeue());
+                }
+            }
+        }
+    }
+
+    /// <summary>
     /// Seekable HTTP stream for media sources that need request headers. It requests bounded byte
     /// ranges, so playback does not buffer an entire video in memory. Servers that ignore Range are
     /// still streamed from the beginning when the player seeks.
@@ -55,6 +104,12 @@ namespace Nuvio.Playback
         private const int HeaderTimeoutSeconds = 15;
         private readonly HttpClient _client;
         private readonly Uri _uri;
+        // Effective User-Agent for this stream, sent per request (never
+        // via DefaultRequestHeaders, so it can switch mid-stream). Starts
+        // as the stream-supplied UA, the simple UA for a remembered host,
+        // or "NuvioUWP"; switches to the simple UA after a 428/403 (see
+        // OpenRangeAsync). Only touched under _readGate / during create.
+        private string _userAgent;
         private readonly SemaphoreSlim _readGate = new SemaphoreSlim(1, 1);
         private HttpResponseMessage _response;
         private Stream _responseStream;
@@ -67,10 +122,11 @@ namespace Nuvio.Playback
         // A fresh instance is created per source, so no explicit reset.
         private bool _retriedFromZeroOn416;
 
-        private HttpRangeStream(HttpClient client, Uri uri, long length, string contentType)
+        private HttpRangeStream(HttpClient client, Uri uri, long length, string contentType, string userAgent)
         {
             _client = client;
             _uri = uri;
+            _userAgent = userAgent;
             // length < 0 means the server never reported one: Length reports
             // long.MaxValue so the stream stays seekable/readable and WMF can
             // still play it; the end is signalled by a 0-byte read instead.
@@ -122,21 +178,31 @@ namespace Nuvio.Playback
             var client = new HttpClient(handler);
             try
             {
-                AddDefaultHeaders(client, headers, uri);
+                var userAgent = AddDefaultHeaders(client, headers, uri);
                 long? length = null;
                 string contentType = null;
 
                 // A failed HEAD must not kill playback: some origins reject HEAD
-                // outright while serving GET fine.
+                // outright while serving GET fine. A 428/403 here is not
+                // retried on the HEAD itself: the GET probe below (or the
+                // first range read) runs the simple-UA retry, so a
+                // HEAD-only rejection never switches the UA for the media.
                 try
                 {
                     using (var head = new HttpRequestMessage(HttpMethod.Head, uri))
-                    using (var response = await SendWithHeaderTimeoutAsync(client, head, token))
                     {
-                        if (response.IsSuccessStatusCode)
+                        head.Headers.TryAddWithoutValidation("User-Agent", userAgent);
+                        using (var response = await SendWithHeaderTimeoutAsync(client, head, token))
                         {
-                            length = response.Content.Headers.ContentLength;
-                            contentType = response.Content.Headers.ContentType == null ? null : response.Content.Headers.ContentType.MediaType;
+                            if (response.IsSuccessStatusCode)
+                            {
+                                length = response.Content.Headers.ContentLength;
+                                contentType = response.Content.Headers.ContentType == null ? null : response.Content.Headers.ContentType.MediaType;
+                            }
+                            else
+                            {
+                                Log.Write("Media HEAD request for host " + uri.Host + " returned HTTP " + (int)response.StatusCode + "; continuing with a range probe");
+                            }
                         }
                     }
                 }
@@ -156,23 +222,49 @@ namespace Nuvio.Playback
                     // an unsuccessful probe just means the length stays unknown.
                     try
                     {
-                        using (var probe = new HttpRequestMessage(HttpMethod.Get, uri))
+                        // One immediate retry with the simple UA on
+                        // 428/403: the probe is a real GET, so a rejection
+                        // here is the UA gate the range reads would hit.
+                        var probeRetriedWithSimpleUserAgent = false;
+                        string pendingRememberFinalHost = null;
+                        while (true)
                         {
-                            probe.Headers.Range = new RangeHeaderValue(0, 0);
-                            using (var response = await SendWithHeaderTimeoutAsync(client, probe, token))
+                            using (var probe = new HttpRequestMessage(HttpMethod.Get, uri))
                             {
-                                if (response.IsSuccessStatusCode)
+                                probe.Headers.Range = new RangeHeaderValue(0, 0);
+                                probe.Headers.TryAddWithoutValidation("User-Agent", userAgent);
+                                using (var response = await SendWithHeaderTimeoutAsync(client, probe, token))
                                 {
-                                    var range = response.Content.Headers.ContentRange;
-                                    length = range != null && range.Length.HasValue
-                                        ? range.Length
-                                        : response.Content.Headers.ContentLength;
-                                    if (string.IsNullOrWhiteSpace(contentType) && response.Content.Headers.ContentType != null)
-                                        contentType = response.Content.Headers.ContentType.MediaType;
-                                }
-                                else
-                                {
-                                    Log.Write("Media range probe for host " + uri.Host + " returned HTTP " + (int)response.StatusCode + "; continuing without a known length");
+                                    var statusCode = (int)response.StatusCode;
+                                    var finalHost = FinalHost(response);
+                                    if (probeRetriedWithSimpleUserAgent && !UserAgentFallback.IsUserAgentRejection(statusCode))
+                                    {
+                                        UserAgentFallback.Remember(uri.Host);
+                                        UserAgentFallback.Remember(pendingRememberFinalHost);
+                                        UserAgentFallback.Remember(finalHost);
+                                    }
+                                    if (response.IsSuccessStatusCode)
+                                    {
+                                        var range = response.Content.Headers.ContentRange;
+                                        length = range != null && range.Length.HasValue
+                                            ? range.Length
+                                            : response.Content.Headers.ContentLength;
+                                        if (string.IsNullOrWhiteSpace(contentType) && response.Content.Headers.ContentType != null)
+                                            contentType = response.Content.Headers.ContentType.MediaType;
+                                        break;
+                                    }
+                                    if (UserAgentFallback.IsUserAgentRejection(statusCode) &&
+                                        !probeRetriedWithSimpleUserAgent &&
+                                        !string.Equals(userAgent, UserAgentFallback.SimpleUserAgent, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        probeRetriedWithSimpleUserAgent = true;
+                                        pendingRememberFinalHost = finalHost;
+                                        userAgent = UserAgentFallback.SimpleUserAgent;
+                                        Log.Write("Media range probe for host " + uri.Host + " returned HTTP " + statusCode + "; retrying once with simple User-Agent " + UserAgentFallback.SimpleUserAgent);
+                                        continue;
+                                    }
+                                    Log.Write("Media range probe for host " + uri.Host + " returned HTTP " + statusCode + "; continuing without a known length");
+                                    break;
                                 }
                             }
                         }
@@ -193,7 +285,7 @@ namespace Nuvio.Playback
                     length = -1;
                 }
 
-                return new HttpRangeStream(client, uri, length.Value, contentType);
+                return new HttpRangeStream(client, uri, length.Value, contentType, userAgent);
             }
             catch
             {
@@ -202,9 +294,15 @@ namespace Nuvio.Playback
             }
         }
 
-        private static void AddDefaultHeaders(HttpClient client, IDictionary<string, string> headers, Uri uri)
+        // Applies every stream header except User-Agent to the client's
+        // defaults and returns the effective User-Agent, which is sent
+        // per request instead: a 428/403 must be able to switch it
+        // mid-stream, and DefaultRequestHeaders is not a safe thing to
+        // mutate once requests have started. A remembered host (see
+        // UserAgentFallback) overrides even a stream-supplied UA.
+        private static string AddDefaultHeaders(HttpClient client, IDictionary<string, string> headers, Uri uri)
         {
-            var hasUserAgent = false;
+            string suppliedUserAgent = null;
             if (headers != null)
             {
                 foreach (var header in headers)
@@ -212,6 +310,19 @@ namespace Nuvio.Playback
                     if (string.IsNullOrWhiteSpace(header.Key) ||
                         header.Key.Equals("Range", StringComparison.OrdinalIgnoreCase))
                         continue;
+
+                    if (header.Key.Equals("User-Agent", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // First applicable supplied UA wins. Applicability
+                        // is tested on a throwaway request so a value the
+                        // stack cannot apply falls back exactly as before
+                        // (R4) instead of leaving requests with no UA.
+                        if (suppliedUserAgent == null && CanApplyUserAgent(header.Value ?? string.Empty))
+                            suppliedUserAgent = header.Value ?? string.Empty;
+                        else if (suppliedUserAgent == null)
+                            Log.Write("Skipping media request header 'User-Agent' for host " + uri.Host + ": the native HTTP stack cannot apply it");
+                        continue;
+                    }
 
                     // R4: one bad header from addon data must not kill the
                     // open. Skip it, log its name only (never its value),
@@ -230,11 +341,41 @@ namespace Nuvio.Playback
                         Log.Write("Skipping media request header '" + SafeHeaderName(header.Key) + "' for host " + uri.Host + ": the native HTTP stack cannot apply it");
                         continue;
                     }
-                    if (header.Key.Equals("User-Agent", StringComparison.OrdinalIgnoreCase)) hasUserAgent = true;
                 }
             }
+            if (UserAgentFallback.IsRemembered(uri.Host))
+            {
+                Log.Write("Host " + uri.Host + " rejected the previous User-Agent earlier this session; using simple User-Agent " + UserAgentFallback.SimpleUserAgent + " from the start");
+                return UserAgentFallback.SimpleUserAgent;
+            }
             // Some origins (and CDNs) reject requests with no User-Agent at all.
-            if (!hasUserAgent) client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "NuvioUWP");
+            return suppliedUserAgent ?? "NuvioUWP";
+        }
+
+        private static bool CanApplyUserAgent(string value)
+        {
+            try
+            {
+                using (var probe = new HttpRequestMessage())
+                {
+                    return probe.Headers.TryAddWithoutValidation("User-Agent", value);
+                }
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        // Host that actually answered, after redirects (Microsoft Learn:
+        // HttpResponseMessage.RequestMessage points at the final request
+        // message; applies to UWP 10.0). The rejection may come from a
+        // redirect target while later requests still start at uri.Host,
+        // so callers remember both. Host only, never the full URL.
+        private static string FinalHost(HttpResponseMessage response)
+        {
+            var requestUri = response.RequestMessage == null ? null : response.RequestMessage.RequestUri;
+            return requestUri == null ? null : requestUri.Host;
         }
 
         // Header names come from addon data, so only a plain token-shaped
@@ -306,17 +447,29 @@ namespace Nuvio.Playback
             var end = Math.Min(Length - 1, start + RangeSize - 1);
             HttpResponseMessage response = null;
             var attempt = 0;
+            // 428/403 simple-UA retry state: at most one per range open,
+            // immediate, and outside the transient attempt budget. The
+            // host is remembered only when the retry's response is not
+            // itself 428/403 (see UserAgentFallback); pending* carries
+            // that decision across the retry (and across any transient
+            // retries that follow it).
+            var retriedWithSimpleUserAgent = false;
+            string userAgentBeforeRetry = null;
+            string pendingRememberFinalHost = null;
+            var pendingRemember = false;
 
             // Retry loop: only the range request itself is retried, and only
-            // for transient failures (5xx/429/408 or a network blip). A 416
-            // returns at once (end of stream), other 4xx fail at once, and
-            // body handling below (wrong offset, skip cap) is deterministic
-            // so it is never retried.
+            // for transient failures (5xx/429/408 or a network blip) plus
+            // the one 428/403 simple-UA retry. A 416 returns at once (end
+            // of stream), other 4xx fail at once, and body handling below
+            // (wrong offset, skip cap) is deterministic so it is never
+            // retried.
             while (true)
             {
                 attempt++;
                 var request = new HttpRequestMessage(HttpMethod.Get, _uri);
                 request.Headers.Range = new RangeHeaderValue(start, end);
+                request.Headers.TryAddWithoutValidation("User-Agent", _userAgent);
                 try
                 {
                     var getStart = Environment.TickCount;
@@ -344,7 +497,30 @@ namespace Nuvio.Playback
                     }
                     var getMs = Environment.TickCount - getStart;
                     Log.Write("FFmpeg range read: bytes=" + start + "-" + end + " getMs=" + getMs + " gateWaitMs=" + gateWaitMs);
+                    var finalHost = FinalHost(response);
                     request.Dispose();
+                    if (pendingRemember)
+                    {
+                        pendingRemember = false;
+                        if (!UserAgentFallback.IsUserAgentRejection((int)response.StatusCode))
+                        {
+                            // The simple UA passed the gate: remember the
+                            // request host and the redirect target so
+                            // later requests start simple.
+                            UserAgentFallback.Remember(_uri.Host);
+                            UserAgentFallback.Remember(pendingRememberFinalHost);
+                            UserAgentFallback.Remember(finalHost);
+                        }
+                        else if (userAgentBeforeRetry != null)
+                        {
+                            // Rejected with the simple UA too: restore the
+                            // original UA for any later read on this
+                            // stream and remember nothing.
+                            _userAgent = userAgentBeforeRetry;
+                        }
+                        pendingRememberFinalHost = null;
+                        userAgentBeforeRetry = null;
+                    }
                     if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable)
                     {
                         if (!_retriedFromZeroOn416)
@@ -370,6 +546,26 @@ namespace Nuvio.Playback
                     }
                     if (response.IsSuccessStatusCode) break;
                     var status = (int)response.StatusCode;
+                    if (UserAgentFallback.IsUserAgentRejection(status) &&
+                        !retriedWithSimpleUserAgent &&
+                        !string.Equals(_userAgent, UserAgentFallback.SimpleUserAgent, StringComparison.OrdinalIgnoreCase))
+                    {
+                        // UA rejection, not a rate limit: retry the same
+                        // range at once with the simple UA. attempt-- keeps
+                        // this outside the transient budget, so a following
+                        // 429/5xx still gets its full retries (with the
+                        // simple UA, and Retry-After honored as before).
+                        retriedWithSimpleUserAgent = true;
+                        userAgentBeforeRetry = _userAgent;
+                        pendingRememberFinalHost = finalHost;
+                        pendingRemember = true;
+                        _userAgent = UserAgentFallback.SimpleUserAgent;
+                        Log.Write("FFmpeg range read for host " + _uri.Host + " returned HTTP " + status + "; retrying once with simple User-Agent " + UserAgentFallback.SimpleUserAgent);
+                        response.Dispose();
+                        response = null;
+                        attempt--;
+                        continue;
+                    }
                     if (!IsTransientStatus(status) || attempt >= MaxRangeAttempts)
                     {
                         response.EnsureSuccessStatusCode();

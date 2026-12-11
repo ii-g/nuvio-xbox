@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices.WindowsRuntime;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using FFmpegInteropX;
@@ -45,6 +46,11 @@ namespace Nuvio.Playback
         private bool _readySent;
         private bool _openFailed;
         private string _lastErrorKind; // e.g. DecodingError, SourceNotSupported, NetworkError
+        // HTTP status parsed from the open exception chain, when the
+        // failing layer named one (0 = not visible on this path, e.g.
+        // FFmpeg fetching the URI itself). Feeds the recovery class;
+        // the status integer is the only part of the message kept.
+        private int _lastHttpStatus;
         private bool _disposed;
         private long _openGeneration;
         // 6.1b: generation whose 416 retry already ran (-1 when none). A
@@ -244,6 +250,7 @@ namespace Nuvio.Playback
         public void SetUnavailable(string reason)
         {
             _lastErrorKind = "Unavailable";
+            _lastHttpStatus = 0;
             RaiseState("error", reason);
             RaiseEnded("error", reason);
         }
@@ -256,6 +263,7 @@ namespace Nuvio.Playback
             _readySent = false;
             _openFailed = false;
             _lastErrorKind = null;
+            _lastHttpStatus = 0;
             _hardwareDecodingRequested = request != null && request.HardwareDecoding;
             _lastPositionSeconds = request == null ? 0 : Math.Max(0, request.StartSeconds);
             _playWhenOpened = false;
@@ -308,7 +316,7 @@ namespace Nuvio.Playback
                 // the message may carry the stream URL, so it is never logged raw.
                 Log.Write("FFmpeg media source could not be opened: " + DescribeOpenException(ex) +
                     " hwdec=" + _hardwareDecodingRequested + " at " + Math.Round(_lastPositionSeconds) + "s");
-                FailOpen(generation, "FFmpeg could not open this source.", ClassifyOpenError(ex));
+                FailOpen(generation, "FFmpeg could not open this source.", ClassifyOpenError(ex), TryParseHttpStatus(ex));
             }
         }
 
@@ -416,7 +424,7 @@ namespace Nuvio.Playback
                 Log.Write("FFmpeg media source could not be opened: " + DescribeOpenException(ex) +
                     " stage=" + stage +
                     " hwdec=" + _hardwareDecodingRequested + " at " + Math.Round(_lastPositionSeconds) + "s");
-                FailOpen(generation, "FFmpeg could not open this source.", ClassifyOpenError(ex));
+                FailOpen(generation, "FFmpeg could not open this source.", ClassifyOpenError(ex), TryParseHttpStatus(ex));
             }
             finally
             {
@@ -500,6 +508,20 @@ namespace Nuvio.Playback
                         if (session != null)
                         {
                             var positionSeconds = session.Position.TotalSeconds;
+                            // Round A item 5: playback confirmed but
+                            // the ready gate is held at 0x0. The 30s
+                            // size guard owns the outcome from here —
+                            // the open watchdog must not fail this as
+                            // OpenTimeout, nor kick a user pause.
+                            if (_playbackConfirmedTicks != 0 && !_readySent)
+                            {
+                                if (session.NaturalVideoWidth != 0 && session.NaturalVideoHeight != 0)
+                                    SignalVideoReady(session);
+                                else
+                                    Log.Write("FFmpeg ready gate still held (" + tickElapsed + "s, size=0x0 pos=" + Math.Round(positionSeconds) + "s)");
+                                previousPositionSeconds = positionSeconds;
+                                return;
+                            }
                             if (session.PlaybackState == MediaPlaybackState.Playing &&
                                 positionSeconds > previousPositionSeconds)
                             {
@@ -573,7 +595,8 @@ namespace Nuvio.Playback
                 var remainderSeconds = timeoutSeconds - (timeoutSeconds / 5) * 5;
                 if (remainderSeconds > 0)
                     await Task.Delay(TimeSpan.FromSeconds(remainderSeconds)).ConfigureAwait(false);
-                if (_disposed || !IsCurrentOpen(generation, CancellationToken.None) || _readySent || _openFailed) return;
+                if (_disposed || !IsCurrentOpen(generation, CancellationToken.None) || _readySent || _openFailed ||
+                    _playbackConfirmedTicks != 0) return;
                 FailOpen(generation, "The stream did not start within 30 seconds. Check the link or network, then try again.", "OpenTimeout");
             }
             catch (Exception ex)
@@ -657,7 +680,7 @@ namespace Nuvio.Playback
             return false;
         }
 
-        private void FailOpen(long generation, string message, string errorKind)
+        private void FailOpen(long generation, string message, string errorKind, int httpStatus = 0)
         {
             if (generation != Interlocked.Read(ref _openGeneration) || _disposed || _openFailed) return;
             _openFailed = true;
@@ -666,7 +689,11 @@ namespace Nuvio.Playback
             // the hybrid player falls back on "player.ended" + errorKind,
             // and a missing kind used to surface there as "unknown".
             _lastErrorKind = string.IsNullOrEmpty(errorKind) ? "OpenError" : errorKind;
-            Log.Write("FFmpeg open failed (" + _lastErrorKind + ") at " + Math.Round(_lastPositionSeconds) +
+            _lastHttpStatus = httpStatus;
+            Log.Write("FFmpeg open failed (" + _lastErrorKind + ", class=" +
+                PlaybackErrorClassifier.Classify(_lastErrorKind, _lastHttpStatus) +
+                (_lastHttpStatus > 0 ? ", http=" + _lastHttpStatus : string.Empty) +
+                ") at " + Math.Round(_lastPositionSeconds) +
                 "s hwdec=" + _hardwareDecodingRequested);
             CancelPendingOpen();
             try
@@ -692,6 +719,61 @@ namespace Nuvio.Playback
         {
             if (ex == null) return "OpenError";
             return ex.GetType().Name + ":0x" + ex.HResult.ToString("X8");
+        }
+
+        // Round A item 2: the HTTP status, where the failing layer named
+        // one in its exception message — HttpRangeStream's
+        // EnsureSuccessStatusCode ("Response status code does not
+        // indicate success: 404 …"), an "HTTP 403 …" IOException, or
+        // FFmpeg's own "Server returned 404 Not Found" / "HTTP error
+        // 403 Forbidden" when it fetched the URI itself. Only the
+        // three-digit integer is extracted; the message itself is
+        // never logged here (it may carry the stream URL or a token —
+        // DescribeOpenException redacts it for the log line). Returns
+        // 0 when no status is visible on this path, which the
+        // classifier treats as "kind only".
+        private static readonly Regex[] HttpStatusPatterns =
+        {
+            new Regex(@"\bHTTP(?:\s+error)?\s+(\d{3})\b", RegexOptions.IgnoreCase),
+            new Regex(@"\bServer returned\s+(\d{3})\b", RegexOptions.IgnoreCase),
+            new Regex(@"\bstatus code[^\d]{0,40}(\d{3})\b", RegexOptions.IgnoreCase),
+        };
+
+        private static int TryParseHttpStatus(Exception ex)
+        {
+            var current = ex;
+            var depth = 0;
+            while (current != null && depth < 5)
+            {
+                var status = ParseHttpStatusMessage(current.Message);
+                if (status > 0) return status;
+                var aggregate = current as AggregateException;
+                if (aggregate != null)
+                {
+                    foreach (var inner in aggregate.InnerExceptions)
+                    {
+                        status = TryParseHttpStatus(inner);
+                        if (status > 0) return status;
+                    }
+                }
+                current = current.InnerException;
+                depth++;
+            }
+            return 0;
+        }
+
+        private static int ParseHttpStatusMessage(string message)
+        {
+            if (string.IsNullOrEmpty(message)) return 0;
+            foreach (var pattern in HttpStatusPatterns)
+            {
+                var match = pattern.Match(message);
+                int status;
+                if (match.Success && int.TryParse(match.Groups[1].Value, out status) &&
+                    status >= 400 && status < 600)
+                    return status;
+            }
+            return 0;
         }
 
         // Type + HResult + the exception messages, with any URL redacted.
@@ -1081,7 +1163,7 @@ namespace Nuvio.Playback
                 var retried = false;
                 await view.Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Normal, () =>
                 {
-                    if (_disposed || _openFailed || _readySent || generation != Interlocked.Read(ref _openGeneration)) return;
+                    if (_disposed || _openFailed || _readySent || _playbackConfirmedTicks != 0 || generation != Interlocked.Read(ref _openGeneration)) return;
                     var player = _mediaPlayer;
                     if (player == null) return;
                     MediaPlaybackSession session;
@@ -1195,8 +1277,15 @@ namespace Nuvio.Playback
             Log.Write("FFmpeg video readiness check: state=" + session.PlaybackState +
                 " size=" + session.NaturalVideoWidth + "x" + session.NaturalVideoHeight +
                 " readySent=" + _readySent + " openFailed=" + _openFailed + " disposed=" + _disposed);
+            // Playing is required for a first confirmation; once
+            // playback already confirmed advancing (ready gate held
+            // at 0x0), a size arriving while Paused also releases
+            // the gate — the open has proven itself either way.
             if (_disposed || _openFailed || _readySent ||
-                session.PlaybackState != MediaPlaybackState.Playing ||
+                (session.PlaybackState != MediaPlaybackState.Playing &&
+                 !(_playbackConfirmedTicks != 0 &&
+                   (session.PlaybackState == MediaPlaybackState.Paused ||
+                    session.PlaybackState == MediaPlaybackState.Buffering))) ||
                 session.NaturalVideoHeight == 0 || session.NaturalVideoWidth == 0)
                 return;
 
@@ -1213,18 +1302,30 @@ namespace Nuvio.Playback
         // Playback itself proved the open: the watchdog saw Playing with
         // a position advancing past the previous tick, while the
         // video-size gate in SignalVideoReady never fired (size stayed
-        // 0, or the Playing transition never arrived with a size). This
-        // completes the same open-success effects SignalVideoReady
-        // performs — show the surface (Open hid it and only the ready
-        // path restores it), let the heartbeat run, and raise
-        // player.ready — under its own log line, so later logs tell
-        // this path apart from "video track ready". A genuinely stuck
-        // open never reaches here: no advance means no confirmation,
-        // and the watchdog still fails it at 30s.
+        // 0, or the Playing transition never arrived with a size).
+        //
+        // Round A item 5 (ready gate): advancing audio at 0x0 is NOT
+        // ready. The old code raised player.ready here and revealed
+        // the surface, which reset the ViewModel recovery ladder
+        // before the 30s size guard failed the open to VLC — a false
+        // success that burned the episode's retry/refresh markers.
+        // Now, with a video stream present but no size, confirmation
+        // is recorded internally only (heartbeat/black-screen seek
+        // keep running) and ready/surface wait for a non-zero size
+        // (SignalVideoReady) or the existing 30s size guard
+        // (FailIfVideoStillMissingAsync -> VideoSizeZero -> VLC).
+        // The one bounded exception is a source with no video stream
+        // at all (audio-only): it can never produce a size, so ready
+        // is raised here at once — but the surface stays hidden,
+        // there is no picture to reveal. A genuinely stuck open
+        // never reaches here: no advance means no confirmation, and
+        // the watchdog still fails it at 30s.
         private void ConfirmOpenByPlayback(long generation, MediaPlaybackSession session)
         {
             if (_disposed || _openFailed || _readySent || generation != Interlocked.Read(ref _openGeneration)) return;
-            _readySent = true;
+            // Idempotent per open: the watchdog ticks again while the
+            // size gate is held, and must not restart the guard.
+            if (_playbackConfirmedTicks != 0 && _confirmedGeneration == generation) return;
             _confirmedGeneration = generation;
             _playbackConfirmedTicks = DateTime.UtcNow.Ticks;
             _confirmedPositionSeconds = session.Position.TotalSeconds;
@@ -1234,21 +1335,53 @@ namespace Nuvio.Playback
                 " size=" + session.NaturalVideoWidth + "x" + session.NaturalVideoHeight + ")");
             LogActualDecoder("playback-confirmed");
             LogVideoSourceInfo("playback-confirmed", session);
-            Raise("player.ready", new JsonObject());
-            if (_view != null) SetViewOpacity(1);
-            if (session.NaturalVideoWidth == 0 || session.NaturalVideoHeight == 0)
+            if (session.NaturalVideoWidth != 0 && session.NaturalVideoHeight != 0)
             {
-                _videoSizeWasZero = true;
-                Log.Write("FFmpeg open confirmed with no video size; will fall back to VLC if size stays 0x0 for 30s");
-                _ = FailIfVideoStillMissingAsync(generation);
+                _readySent = true;
+                Raise("player.ready", new JsonObject());
+                if (_view != null) SetViewOpacity(1);
+                return;
+            }
+            _videoSizeWasZero = true;
+            if (!HasVideoStream())
+            {
+                // Bounded audio-only exception (see above): no video
+                // stream exists, so no size can ever arrive.
+                _readySent = true;
+                Log.Write("FFmpeg ready gate: audio-only source (no video stream); raising ready without a video size, surface stays hidden");
+                Raise("player.ready", new JsonObject());
+                return;
+            }
+            Log.Write("FFmpeg ready gate held: playback advancing at 0x0; ready and surface wait for a video size, falling back to VLC if size stays 0x0 for 30s");
+            _ = FailIfVideoStillMissingAsync(generation);
+        }
+
+        // True when the opened source carries at least one video
+        // stream. Unreadable source info counts as "has video": the
+        // size guard then owns the outcome, so an odd path is bounded
+        // by the guard instead of being declared audio-only.
+        private bool HasVideoStream()
+        {
+            try
+            {
+                var source = _ffmpegSource;
+                if (source == null || source.VideoStreams == null) return true;
+                return source.VideoStreams.Count > 0;
+            }
+            catch (Exception)
+            {
+                return true;
             }
         }
 
-        // A3: the open was confirmed by playback (audio advancing) but no
-        // video size ever appeared. Give the picture 30s to show up; if it
-        // still has not, fail the open so the hybrid player falls back to
-        // VLC — any FailOpen after confirmation raises player.ended with
-        // reason=error, which the hybrid treats as a fallback trigger.
+        // A3 + Round A item 5: the open was confirmed by playback
+        // (audio advancing) but no video size ever appeared, and the
+        // ready gate is holding ready/surface. Give the picture 30s
+        // to show up; if it still has not, fail the open so the
+        // hybrid player falls back to VLC — FailOpen raises
+        // player.ended with reason=error, which the hybrid treats as
+        // a fallback trigger. This guard is the bounded exception
+        // that keeps the gate from hanging an odd path forever.
         // Generation-guarded on the UI thread before any action.
         // F7: Paused at 30s no longer skips the fallback outright (the
         // old code left an audio-only open stuck forever in exactly the
@@ -1265,12 +1398,15 @@ namespace Nuvio.Playback
                 var retryPaused = false;
                 await view.Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Normal, () =>
                 {
-                    if (_disposed || generation != Interlocked.Read(ref _openGeneration) || _openFailed || !_readySent) return;
+                    if (_disposed || generation != Interlocked.Read(ref _openGeneration) || _openFailed || _readySent || _playbackConfirmedTicks == 0) return;
                     var session = _mediaPlayer == null ? null : _mediaPlayer.PlaybackSession;
                     if (session == null) return;
                     if (session.NaturalVideoWidth != 0 && session.NaturalVideoHeight != 0)
                     {
                         Log.Write("FFmpeg video size appeared before 30s fallback (" + session.NaturalVideoWidth + "x" + session.NaturalVideoHeight + "); no fallback");
+                        // Release the ready gate (no-op if ready
+                        // already went out via SignalVideoReady).
+                        SignalVideoReady(session);
                         return;
                     }
                     if (session.PlaybackState == MediaPlaybackState.Paused)
@@ -1293,12 +1429,13 @@ namespace Nuvio.Playback
                 if (retryView == null) return;
                 await retryView.Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Normal, () =>
                 {
-                    if (_disposed || generation != Interlocked.Read(ref _openGeneration) || _openFailed || !_readySent) return;
+                    if (_disposed || generation != Interlocked.Read(ref _openGeneration) || _openFailed || _readySent || _playbackConfirmedTicks == 0) return;
                     var session = _mediaPlayer == null ? null : _mediaPlayer.PlaybackSession;
                     if (session == null) return;
                     if (session.NaturalVideoWidth != 0 && session.NaturalVideoHeight != 0)
                     {
                         Log.Write("FFmpeg video size appeared after Paused Play() retry (" + session.NaturalVideoWidth + "x" + session.NaturalVideoHeight + "); no fallback");
+                        SignalVideoReady(session);
                         return;
                     }
                     Log.Write("FFmpeg video size still 0x0 after Paused Play() retry; falling back to VLC");
@@ -1324,7 +1461,7 @@ namespace Nuvio.Playback
         // it was meant to unstick.
         private void TryBlackScreenRecovery(MediaPlaybackSession session, long nowTicks)
         {
-            if (_disposed || _openFailed || !_readySent || _playbackConfirmedTicks == 0 ||
+            if (_disposed || _openFailed || _playbackConfirmedTicks == 0 ||
                 session.PlaybackState != MediaPlaybackState.Playing ||
                 session.NaturalVideoWidth != 0 || session.NaturalVideoHeight != 0 ||
                 nowTicks - _playbackConfirmedTicks < TimeSpan.TicksPerSecond * 15 ||
@@ -1364,6 +1501,9 @@ namespace Nuvio.Playback
                 {
                     _videoSizeWasZero = false;
                     Log.Write("FFmpeg video size appeared after ready: " + session.NaturalVideoWidth + "x" + session.NaturalVideoHeight + " (was 0x0)");
+                    // The audio-only ready exception kept the surface
+                    // hidden; a size arriving after all reveals it.
+                    if (_readySent && _view != null) SetViewOpacity(1);
                 }
                 return;
             }
@@ -1428,7 +1568,7 @@ namespace Nuvio.Playback
             Interlocked.Increment(ref _positionChangedSinceTimerHeartbeat);
             var previousEventTicks = Interlocked.Exchange(ref _lastPositionChangedTicks, now.Ticks);
             var previousHeartbeat = Interlocked.Read(ref _lastHeartbeatTicks);
-            if (_readySent && sender.PlaybackState == MediaPlaybackState.Playing &&
+            if ((_readySent || _playbackConfirmedTicks != 0) && sender.PlaybackState == MediaPlaybackState.Playing &&
                 now.Ticks - previousHeartbeat >= TimeSpan.TicksPerSecond * 10 &&
                 Interlocked.CompareExchange(ref _lastHeartbeatTicks, now.Ticks, previousHeartbeat) == previousHeartbeat)
             {
@@ -1478,7 +1618,7 @@ namespace Nuvio.Playback
             try { session = player.PlaybackSession; }
             catch (Exception) { return; }
             if (session == null) return;
-            if (!_readySent || session.PlaybackState != MediaPlaybackState.Playing)
+            if ((!_readySent && _playbackConfirmedTicks == 0) || session.PlaybackState != MediaPlaybackState.Playing)
             {
                 _timerRateBaselineValid = false;
                 return;
@@ -1861,6 +2001,9 @@ namespace Nuvio.Playback
             ClearPendingBuffering();
             var message = string.IsNullOrWhiteSpace(args.ErrorMessage) ? "FFmpeg could not play this media." : args.ErrorMessage;
             _lastErrorKind = args.Error.ToString();
+            // A mid-playback MediaFailed carries no HTTP status; do not
+            // let a status from an earlier open leak into its class.
+            _lastHttpStatus = 0;
             try { _lastPositionSeconds = Math.Max(0, sender.PlaybackSession.Position.TotalSeconds); }
             catch (Exception) { /* fall back to the last throttled position */ }
             var extended = args.ExtendedErrorCode;
@@ -1889,9 +2032,17 @@ namespace Nuvio.Playback
             payload.SetNamedValue("reason", JsonValue.CreateStringValue(reason));
             if (message != null) payload.SetNamedValue("message", JsonValue.CreateStringValue(message));
             // Lets the hybrid player tell codec failures (which VLC can play)
-            // apart from other errors. Never carries header values or URLs.
+            // apart from other errors, and the ladder route by class
+            // (Round A item 2). Never carries header values or URLs;
+            // httpStatus is the bare integer when one was visible.
             if (reason == "error" && !string.IsNullOrEmpty(_lastErrorKind))
+            {
                 payload.SetNamedValue("errorKind", JsonValue.CreateStringValue(_lastErrorKind));
+                payload.SetNamedValue("errorClass", JsonValue.CreateStringValue(
+                    PlaybackErrorClassifier.Classify(_lastErrorKind, _lastHttpStatus)));
+                if (_lastHttpStatus > 0)
+                    payload.SetNamedValue("httpStatus", JsonValue.CreateNumberValue(_lastHttpStatus));
+            }
             Raise("player.ended", payload);
         }
         private void Raise(string type, JsonObject payload)

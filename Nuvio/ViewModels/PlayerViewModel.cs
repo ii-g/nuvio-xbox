@@ -215,6 +215,21 @@ namespace Nuvio.ViewModels
         private bool _refreshInFlight;
         private string _sameSourceRetriedUrl;
         private string _refreshedUrl;
+        // Round A: the in-flight refresh was started for an
+        // expired-class failure that Hybrid surfaced BEFORE switching
+        // engines, so a refresh failure still owes the deferred VLC
+        // switch. _fallbackFailureCredit: that deferred switch is
+        // the same failure episode, so its failure must not consume
+        // a second ladder slot. _playingForCurrentOpen /
+        // _openTimerRearmedForPlayback: the ready gate can hold
+        // ready while playback advances at 0x0; the open timer
+        // re-arms once for that instead of pre-empting the size
+        // guard (a stale PlayState from the previous source must
+        // not count, hence the per-open flag).
+        private bool _expiredRefreshPending;
+        private bool _fallbackFailureCredit;
+        private bool _playingForCurrentOpen;
+        private bool _openTimerRearmedForPlayback;
         private NextInfo _nextInfo;
         private bool _nextDismissed;
         private double? _scrubTarget;
@@ -722,6 +737,9 @@ namespace Nuvio.ViewModels
             _lastTime = at;
             _lastTimeAt = DateTime.UtcNow;
             _lastSavedAt = DateTime.UtcNow;
+            _playingForCurrentOpen = false;
+            _openTimerRearmedForPlayback = false;
+            _fallbackFailureCredit = false;
             // F2: a new open restarts the stall baseline (the old position
             // belongs to the previous source).
             _stallCheckPosition = double.NaN;
@@ -766,6 +784,7 @@ namespace Nuvio.ViewModels
             if (_failed || _closed) return;
             var was = PlayState;
             PlayState = state;
+            if (state == "playing") _playingForCurrentOpen = true;
             if (state == "playing" || state == "paused")
             {
                 _lastTimeAt = DateTime.UtcNow;
@@ -854,6 +873,8 @@ namespace Nuvio.ViewModels
                 _consecutiveFailures = 0;
                 _sameSourceRetriedUrl = null;
                 _refreshedUrl = null;
+                _expiredRefreshPending = false;
+                _fallbackFailureCredit = false;
                 // Stall counter is NOT reset here: OnPlayerReady fires for a
                 // stall reconnect too, and resetting it made every stall
                 // look like the first one forever (log 37: two reconnects
@@ -897,7 +918,8 @@ namespace Nuvio.ViewModels
                     }
                     return;
                 }
-                TryNextSource(e.Message);
+                TryNextSource(e.Message, failureKind: e.ErrorKind ?? "ended",
+                    errorClass: e.ErrorClass, httpStatus: e.HttpStatus);
             });
         }
 
@@ -906,6 +928,20 @@ namespace Nuvio.ViewModels
             Dispatch(() =>
             {
                 if (_closed) return;
+                // Round A item 4: an engine switch starts a new open
+                // with its own guard (FFmpeg 30s, then VLC 30s), so
+                // the 35s ViewModel open timeout re-arms here instead
+                // of pre-empting VLC ~5s after the switch and opening
+                // the next source while VLC is still opening. Only
+                // while not ready: a mid-playback switch is not an
+                // open, and Ready already stopped the timer.
+                if (!Ready && !_failed)
+                {
+                    StopTimer(_openTimer);
+                    _openTimer.Interval = TimeSpan.FromSeconds(OpenTimeoutSeconds);
+                    _openTimer.Start();
+                    Log.Write("Recovery: open timeout re-armed on engine switch to " + e.Engine);
+                }
                 if (e.Engine == "LibVLC")
                 {
                     RequestToast(string.IsNullOrEmpty(e.Message)
@@ -955,9 +991,23 @@ namespace Nuvio.ViewModels
         {
             StopTimer(_openTimer);
             if (_closed || Ready || _failed) return;
+            // Round A item 5: playback is advancing but the ready
+            // gate is held at 0x0 — the engine's 30s size guard owns
+            // the outcome (ready on size, or VideoSizeZero to VLC,
+            // whose switch re-arms this timer). Re-arm once instead
+            // of consuming a ladder slot under the guard; the second
+            // expiry still ladders, so nothing hangs forever.
+            if (_playingForCurrentOpen && !_openTimerRearmedForPlayback)
+            {
+                _openTimerRearmedForPlayback = true;
+                _openTimer.Interval = TimeSpan.FromSeconds(OpenTimeoutSeconds);
+                _openTimer.Start();
+                Log.Write("Recovery: open timeout re-armed once (playback advancing, ready gate held)");
+                return;
+            }
             TryNextSource(S("PlayerNoResponse",
                 "The player did not respond. Check the stream link or network, then retry or choose another source."),
-                failureKind: "timeout");
+                failureKind: "timeout", errorClass: "transient");
         }
 
         private void OnFallbackTimerTick(object sender, object e)
@@ -1032,6 +1082,10 @@ namespace Nuvio.ViewModels
                 LoadingText = S("PlayerReconnecting", "Reconnecting…");
                 RequestToast(S("PlayerStalledReconnecting", "Stream stalled. Reconnecting…"));
                 _stallReconnectPending = true;
+                // Round A item 1: forget remembered failures first,
+                // so the reconnect re-tries FFmpeg in auto instead of
+                // being refused or routed straight to VLC.
+                if (Stream != null) _player.ForgetUrl(Stream.Url);
                 Start(Stream, CurrentTime());
             }
             else
@@ -1043,18 +1097,41 @@ namespace Nuvio.ViewModels
             }
         }
 
-        /// <summary>Recovery ladder (6.2/6.4/6.7): one entry point for every
-        /// open failure. The counter increments once here and only here, so
-        /// every step below consumes one of the 3 slots. Order: refresh an
-        /// expired signed link first (retrying the dead link itself would
-        /// be pointless), then one retry of the same source for a transient
-        /// failure, then the next source. A stall failure skips the retry —
-        /// the stall already reconnected once.</summary>
-        private void TryNextSource(string reason, bool allowSameSourceRetry = true, string failureKind = "ended")
+        /// <summary>Recovery ladder (6.2/6.4/6.7 + Round A items 1-2):
+        /// one entry point for every open failure. The counter
+        /// increments once here and only here, so every step below
+        /// consumes one of the 3 slots — except the deferred VLC
+        /// switch after a failed expired-link refresh, which is the
+        /// same episode the refresh already counted
+        /// (_fallbackFailureCredit). Routing is by error class:
+        ///   expired   — refresh/re-resolve the link first; if that
+        ///               cannot run or produces nothing, the deferred
+        ///               engine switch runs, then the next source.
+        ///   permanent — switch/advance immediately: no refresh, no
+        ///               same-source retry on a proven-dead link or
+        ///               unsupported decoder.
+        ///   transient — retry the same source (same engine, via
+        ///               ForgetUrl) first, then refresh, then advance.
+        ///   unknown   — legacy order: refresh if credentialed, one
+        ///               same-source retry, then the next source.
+        /// A stall failure skips the retry — the stall already
+        /// reconnected once.</summary>
+        private void TryNextSource(string reason, bool allowSameSourceRetry = true, string failureKind = "ended",
+            string errorClass = null, int httpStatus = 0)
         {
             if (_closed || _failed) return;
-            Log.Write("Recovery: TryNextSource (" + failureKind + ") failures=" + _consecutiveFailures + " host=" + HostOf(Stream != null ? Stream.Url : null));
-            _consecutiveFailures++;
+            Log.Write("Recovery: TryNextSource (" + failureKind + ", class=" + (errorClass ?? "unknown") +
+                (httpStatus > 0 ? ", http=" + httpStatus : string.Empty) +
+                ") failures=" + _consecutiveFailures + " host=" + HostOf(Stream != null ? Stream.Url : null));
+            if (_fallbackFailureCredit)
+            {
+                _fallbackFailureCredit = false;
+                Log.Write("Recovery: deferred engine-switch failure shares the expired-link episode; no extra ladder slot");
+            }
+            else
+            {
+                _consecutiveFailures++;
+            }
             if (_consecutiveFailures >= MaxConsecutiveFailures)
             {
                 _player.Stop();
@@ -1063,9 +1140,39 @@ namespace Nuvio.ViewModels
                         S("PlayerTriedSources", "Tried {0} sources without success."), _consecutiveFailures));
                 return;
             }
-            if (TryStartLinkRefresh()) return;
+            if (errorClass == "expired")
+            {
+                if (TryStartLinkRefresh(expiredClass: true)) return;
+                if (TryDeferredEngineFallback()) return;
+                ScheduleNextSource(reason);
+                return;
+            }
+            if (errorClass == "permanent")
+            {
+                ScheduleNextSource(reason);
+                return;
+            }
+            if (errorClass == "transient")
+            {
+                if (allowSameSourceRetry && TryStartSameSourceRetry()) return;
+                if (TryStartLinkRefresh(expiredClass: false)) return;
+                ScheduleNextSource(reason);
+                return;
+            }
+            if (TryStartLinkRefresh(expiredClass: false)) return;
             if (allowSameSourceRetry && TryStartSameSourceRetry()) return;
             ScheduleNextSource(reason);
+        }
+
+        /// <summary>Runs the VLC switch Hybrid deferred behind the
+        /// expired-link refresh. On success the switch's own failure
+        /// shares this episode's ladder slot (see TryNextSource).</summary>
+        private bool TryDeferredEngineFallback()
+        {
+            if (!_player.TryFallbackToVlc()) return false;
+            _fallbackFailureCredit = true;
+            Log.Write("Recovery: running deferred engine switch after expired-link refresh");
+            return true;
         }
 
         /// <summary>6.4: schedules one retry of the same source after the
@@ -1080,6 +1187,11 @@ namespace Nuvio.ViewModels
             if (string.Equals(_sameSourceRetriedUrl, current.Url, StringComparison.Ordinal)) return false;
             _sameSourceRetriedUrl = current.Url;
             _stallReconnectPending = true;
+            // Round A item 1: forget remembered engine failures, so
+            // the retry genuinely re-tries FFmpeg in auto instead of
+            // being refused (both-failed) or routed straight to VLC
+            // (primary-failed) without opening anything.
+            _player.ForgetUrl(current.Url);
             Log.Write("Recovery: retrying same source once in " + FallbackDelayMs + "ms (host " + HostOf(current.Url) + ")");
             _fallbackTarget = current;
             _fallbackTimer.Interval = TimeSpan.FromMilliseconds(FallbackDelayMs);
@@ -1121,15 +1233,22 @@ namespace Nuvio.ViewModels
         /// source. Returns true when the refresh owns the outcome (started,
         /// or one is already in flight) — the caller must not schedule
         /// anything else. Returns false when no refresh applies (no signed
-        /// link, or this URL already refreshed once).</summary>
-        private bool TryStartLinkRefresh()
+        /// link, or this URL already refreshed once — the once-per-URL
+        /// guard). Round A: a Debrid-resolved torrent link also
+        /// qualifies even without credential-shaped query keys: it
+        /// came from the 15-minute resolve cache, so re-resolving is
+        /// the refresh. expiredClass marks a refresh Hybrid deferred
+        /// an engine switch behind (see TryDeferredEngineFallback).</summary>
+        private bool TryStartLinkRefresh(bool expiredClass)
         {
             var current = Stream;
             if (current == null || string.IsNullOrEmpty(current.Url)) return false;
-            if (!UrlLooksCredentialed(current.Url)) return false;
+            var debridResolved = !string.IsNullOrEmpty(current.InfoHash) && Debrid != null;
+            if (!UrlLooksCredentialed(current.Url) && !debridResolved) return false;
             if (string.Equals(_refreshedUrl, current.Url, StringComparison.Ordinal)) return false;
             if (_refreshInFlight) return true;
             _refreshInFlight = true;
+            _expiredRefreshPending = expiredClass;
             _refreshedUrl = current.Url;
             Log.Write("Recovery: refreshing expired link (host " + HostOf(current.Url) + ")");
             var _ = RefreshExpiredLinkAsync(current, Ready ? CurrentTime() : _lastTime);
@@ -1139,12 +1258,23 @@ namespace Nuvio.ViewModels
         /// <summary>6.2b: drops the addon's cached stream list, re-fetches
         /// it, matches the same result, and re-opens it from the saved
         /// position. Any failure — no addon, no match, a torrent that
-        /// cannot be re-resolved — falls through to the next source
-        /// without consuming another counter slot.</summary>
+        /// cannot be re-resolved — falls through without consuming
+        /// another counter slot: to the deferred engine switch when
+        /// this refresh preceded one (Round A item 1), else to the
+        /// next source.</summary>
         private async Task RefreshExpiredLinkAsync(StreamItem failed, double resumeAt)
         {
+            // Captured, not read at failure time: the finally below
+            // can run before the dispatched failure handler.
+            var expiredRefresh = _expiredRefreshPending;
             try
             {
+                // Round A item 1: drop the Debrid resolve-cache entry
+                // for the failed item up front, so the dead link
+                // cannot be served again even if this refresh fails
+                // before re-resolving. (ResolveTorrentFreshAsync also
+                // drops and rewrites its own entry.)
+                if (Debrid != null) Debrid.ForgetCachedResolve(failed, _season, _episode);
                 // 6.2a: drop the cached list first, so the fetch below
                 // re-asks the addon instead of returning the same expired
                 // links. (A Handler addon has no transport URL and no cache
@@ -1154,8 +1284,8 @@ namespace Nuvio.ViewModels
                 var addon = _stremio.EnabledAddons().FirstOrDefault(a => a.TransportUrl == failed.AddonUrl);
                 if (addon == null)
                 {
-                    Log.Write("Recovery: link refresh found no addon for the failed source; moving to next source");
-                    Dispatch(() => { if (!_closed) ScheduleNextSource(null); });
+                    Log.Write("Recovery: link refresh found no addon for the failed source");
+                    Dispatch(() => { if (!_closed) RefreshFailed(expiredRefresh); });
                     return;
                 }
                 var fresh = await _stremio.FetchStreamsAsync(addon, Meta.Type, _videoId).ConfigureAwait(false);
@@ -1163,8 +1293,8 @@ namespace Nuvio.ViewModels
                 var match = fresh != null ? fresh.FirstOrDefault(s => MatchesRefreshed(s, failed)) : null;
                 if (match == null)
                 {
-                    Log.Write("Recovery: link refresh found no matching source; moving to next source");
-                    Dispatch(() => { if (!_closed) ScheduleNextSource(null); });
+                    Log.Write("Recovery: link refresh found no matching source");
+                    Dispatch(() => { if (!_closed) RefreshFailed(expiredRefresh); });
                     return;
                 }
                 // A torrent result must be re-resolved against the provider
@@ -1177,8 +1307,8 @@ namespace Nuvio.ViewModels
                     if (_closed) return;
                     if (resolved == null)
                     {
-                        Log.Write("Recovery: link refresh could not re-resolve the torrent; moving to next source");
-                        Dispatch(() => { if (!_closed) ScheduleNextSource(null); });
+                        Log.Write("Recovery: link refresh could not re-resolve the torrent");
+                        Dispatch(() => { if (!_closed) RefreshFailed(expiredRefresh); });
                         return;
                     }
                     match = resolved;
@@ -1192,18 +1322,35 @@ namespace Nuvio.ViewModels
                     // Same source re-opened: keep the stall counter, as
                     // the same-source retry does.
                     _stallReconnectPending = true;
+                    _expiredRefreshPending = false;
+                    // The refreshed link may be the same URL string;
+                    // forget remembered failures for both spellings so
+                    // it re-tries FFmpeg instead of starting on VLC.
+                    _player.ForgetUrl(failed.Url);
+                    _player.ForgetUrl(refreshed.Url);
                     Start(refreshed, resumeAt);
                 });
             }
             catch (Exception ex)
             {
                 Log.Error("Link refresh failed", ex);
-                Dispatch(() => { if (!_closed) ScheduleNextSource(null); });
+                Dispatch(() => { if (!_closed) RefreshFailed(expiredRefresh); });
             }
             finally
             {
                 _refreshInFlight = false;
             }
+        }
+
+        /// <summary>Refresh produced no new link: run the engine
+        /// switch the refresh preceded (expired-class failures only),
+        /// else advance to the next source. No extra counter slot
+        /// either way. UI thread (via Dispatch).</summary>
+        private void RefreshFailed(bool expiredRefresh)
+        {
+            _expiredRefreshPending = false;
+            if (expiredRefresh && TryDeferredEngineFallback()) return;
+            ScheduleNextSource(null);
         }
 
         /// <summary>6.2b: does a freshly fetched result describe the same
@@ -1366,6 +1513,10 @@ namespace Nuvio.ViewModels
         public void RetryFromError()
         {
             if (!HasError) return;
+            // A user retry is a same-source retry: forget remembered
+            // failures so it genuinely re-opens instead of being
+            // refused by the both-failed memory.
+            if (Stream != null) _player.ForgetUrl(Stream.Url);
             Start(Stream, _lastTime);
         }
 

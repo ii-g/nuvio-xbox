@@ -160,6 +160,11 @@ namespace Nuvio.Playback
         private long _loadSeq;
         private string _pageId;
         private bool _readySent;
+        // Round A item 5: ready and surface reveal are separate now.
+        // The bounded no-video-output ready exception must not reveal
+        // the surface; a later real video output reveals it even
+        // though ready already went out.
+        private bool _surfaceRevealed;
         private bool _durationSent;
         private int _lastBufferingPercent = -1;
         private DateTime _lastTimeReport = DateTime.MinValue;
@@ -734,7 +739,7 @@ namespace Nuvio.Playback
                     _request = null;
                     _hasPlayed = false;
                 });
-                RaiseEnded("error", "This kind of link can't be played.");
+                RaiseEnded("error", "This kind of link can't be played.", "VlcInvalidSource");
                 return;
             }
 
@@ -1026,7 +1031,7 @@ namespace Nuvio.Playback
             {
                 if (seq == _loadSeq)
                 {
-                    RaiseEnded("error", message);
+                    RaiseEnded("error", message, "VlcStartFailed");
                 }
             });
         }
@@ -1087,9 +1092,10 @@ namespace Nuvio.Playback
         // Fails the open through the existing VLC error signal — the same
         // "player.ended" error OnEncounteredError raises — so the hybrid
         // player and the view model handle it exactly like any other VLC
-        // failure, with no new failure path: in auto mode the hybrid
-        // remembers the URL in _bothFailedUrls and the view model tries the
-        // next source; in forced-vlc mode nothing is remembered and the
+        // failure, with no new failure path: the kind is VlcOpenTimeout
+        // (transient), so the hybrid does not remember the URL and the
+        // ladder may retry the same source once; in forced-vlc mode
+        // nothing is remembered either and the
         // view model tries the next source with VLC again. The per-seq
         // Exchange makes a second failure for the same load a no-op, and a
         // late Playing/ready for this load is suppressed by the same mark.
@@ -1103,12 +1109,12 @@ namespace Nuvio.Playback
             {
                 return;
             }
-            Log.Write("VLC open failed (OpenTimeout) after " + (int)OpenTimeout.TotalSeconds + "s (" + detail + ")");
+            Log.Write("VLC open failed (VlcOpenTimeout, class=transient) after " + (int)OpenTimeout.TotalSeconds + "s (" + detail + ")");
             RunOnUi(() =>
             {
                 if (seq == _loadSeq)
                 {
-                    RaiseEnded("error", PlaybackErrorMessage);
+                    RaiseEnded("error", PlaybackErrorMessage, "VlcOpenTimeout");
                 }
             });
         }
@@ -1117,6 +1123,10 @@ namespace Nuvio.Playback
         {
             _loadSeq++;
             _readySent = false;
+            _surfaceRevealed = false;
+            // Classification reads _voutCount; a previous film's vout
+            // must not make this load's open failure read as decoder.
+            _voutCount = 0;
             _durationSent = false;
             _lastBufferingPercent = -1;
             ResetEventCoalescing();
@@ -2054,8 +2064,16 @@ namespace Nuvio.Playback
             ApplyTrackPreferences();
             RefreshTracks(seq);
 
-            var hasVideoOutput = _mediaPlayer.VoutCount > 0;
+            // Round A item 5: a video output with a 0x0 size is not
+            // ready and must not reveal the surface — same gate as
+            // FFmpeg. OnVideoOutput releases it when a real size
+            // arrives; the bounded fallback below covers audio-only.
+            uint videoWidth = 0;
+            uint videoHeight = 0;
+            try { _mediaPlayer.Size(0, ref videoWidth, ref videoHeight); } catch (Exception) { }
+            var hasVideoOutput = _mediaPlayer.VoutCount > 0 && videoWidth > 0 && videoHeight > 0;
             _voutCount = (int)_mediaPlayer.VoutCount;
+            var hasVideoTrack = HasVideoTrack();
             var paused = _wantPaused;
             RunOnUi(() =>
             {
@@ -2070,8 +2088,12 @@ namespace Nuvio.Playback
                 }
                 else
                 {
-                    // Audio-only streams never create a video output.
-                    ScheduleReadyFallback(seq);
+                    // Audio-only streams never create a video output;
+                    // a sized output releases the gate first if one
+                    // is coming (OnVideoOutput). With a video track
+                    // present the fallback becomes the size guard
+                    // instead of a 2s ready (see ScheduleReadyFallback).
+                    ScheduleReadyFallback(seq, hasVideoTrack);
                 }
             });
         }
@@ -2110,8 +2132,11 @@ namespace Nuvio.Playback
                     payload.SetNamedValue("width", JsonValue.CreateNumberValue(width));
                     payload.SetNamedValue("height", JsonValue.CreateNumberValue(height));
                     Raise("player.video", payload);
+                    MarkVideoReady(seq, true);
                 }
-                MarkVideoReady(seq, true);
+                // A 0x0 video output releases nothing: ready and the
+                // surface wait for a real size or the bounded
+                // fallback (Round A item 5).
             });
         }
 
@@ -2129,11 +2154,12 @@ namespace Nuvio.Playback
             // A stream that ends before it ever played failed to open; reporting it as finished
             // would make the app move on to the next episode.
             var failedToOpen = !_hasPlayed;
+            var errorKind = failedToOpen ? ClassifyVlcFailure() : null;
             if (failedToOpen)
             {
                 Interlocked.Exchange(ref _openFailedSeq, seq);
             }
-            Log.Write(failedToOpen ? "Stream ended before it played (state=" + SafeState() + ")" : "Stream finished");
+            Log.Write(failedToOpen ? "Stream ended before it played (" + errorKind + ", state=" + SafeState() + ")" : "Stream finished");
             RunOnUi(() =>
             {
                 if (seq == _loadSeq)
@@ -2144,7 +2170,7 @@ namespace Nuvio.Playback
                     {
                         OnTimeChanged(Interlocked.Read(ref _lastTimeMs), force: true);
                     }
-                    RaiseEnded(failedToOpen ? "error" : "eof", failedToOpen ? PlaybackErrorMessage : null);
+                    RaiseEnded(failedToOpen ? "error" : "eof", failedToOpen ? PlaybackErrorMessage : null, errorKind);
                 }
             });
         }
@@ -2158,8 +2184,11 @@ namespace Nuvio.Playback
             {
                 return;
             }
+            var errorKind = ClassifyVlcFailure();
             Interlocked.Exchange(ref _openFailedSeq, seq);
-            Log.Write("VLC could not play the stream (state=" + SafeState() + ") at " + Math.Round(Interlocked.Read(ref _lastTimeMs) / 1000.0) + "s");
+            Log.Write("VLC could not play the stream (" + errorKind + ", class=" +
+                PlaybackErrorClassifier.Classify(errorKind, 0) + ", state=" + SafeState() + ") at " +
+                Math.Round(Interlocked.Read(ref _lastTimeMs) / 1000.0) + "s");
             RunOnUi(() =>
             {
                 if (seq == _loadSeq)
@@ -2168,7 +2197,7 @@ namespace Nuvio.Playback
                     {
                         OnTimeChanged(Interlocked.Read(ref _lastTimeMs), force: true);
                     }
-                    RaiseEnded("error", PlaybackErrorMessage);
+                    RaiseEnded("error", PlaybackErrorMessage, errorKind);
                 }
             });
         }
@@ -2459,28 +2488,95 @@ namespace Nuvio.Playback
         // UI thread. Marks the load ready: raises player.ready, which the
         // view model turns into Ready (hides the loading spinner, enables
         // the controls) and which ends the open watchdog exactly as before.
-        // It also shows the video view again (the pre-gate behaviour): on
-        // vout creation, or on the 2s fallback for audio-only and for loads
-        // whose video output never arrives. The first-frame gate that used
-        // to own the show (log 31) is rolled back: it never opened, so the
-        // view stayed black for every load.
+        // Round A item 5: the surface is revealed only with a real
+        // (non-zero-size) video output. The 2s fallback is the bounded
+        // exception for audio-only / no-output loads: it raises ready
+        // so nothing hangs, but keeps the surface hidden; if a sized
+        // output arrives afterwards, this reveals it then even though
+        // ready already went out. (The first-frame gate that used to
+        // own the show, log 31, stays rolled back: a sized vout is
+        // the reveal signal, not a presented frame.)
         private void MarkVideoReady(long seq, bool hasVideoOutput)
         {
+            if (seq != _loadSeq || Interlocked.Read(ref _openFailedSeq) == seq)
+            {
+                return;
+            }
+            if (_readySent)
+            {
+                if (hasVideoOutput && !_surfaceRevealed)
+                {
+                    _surfaceRevealed = true;
+                    Log.Write("VLC video output arrived after the ready fallback; revealing the surface [view: " + ProbeViewState() + "]");
+                    VideoVisibleChanged?.Invoke(true);
+                }
+                return;
+            }
+            _readySent = true;
+            Log.Write((hasVideoOutput ? "VLC video track ready" : "VLC ready (bounded no-video-output exception; surface stays hidden)") +
+                " [view: " + ProbeViewState() + "]");
+            if (hasVideoOutput)
+            {
+                _surfaceRevealed = true;
+                VideoVisibleChanged?.Invoke(true);
+            }
+            Raise("player.ready", new JsonObject());
+        }
+
+        // Worker. True when the loaded media carries a video track.
+        // Unreadable media counts as no track: the bounded 2s ready
+        // exception then applies, exactly the pre-gate behaviour, so
+        // an odd path can never hang on this check.
+        private bool HasVideoTrack()
+        {
+            try
+            {
+                var player = _mediaPlayer;
+                if (player == null) return false;
+                using (var media = player.Media)
+                {
+                    var tracks = media != null ? media.Tracks : null;
+                    if (tracks == null) return false;
+                    foreach (var track in tracks)
+                    {
+                        if (track.TrackType == TrackType.Video) return true;
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+            return false;
+        }
+
+        // UI thread (called from OnPlaying's RunOnUi). No sized video
+        // output yet: an audio-only load gets the bounded 2s ready
+        // exception; a load with a video track gets the size guard —
+        // ready/surface wait for OnVideoOutput, and if no sized
+        // output arrives within the open timeout the load fails as
+        // VlcDecoderError (permanent) instead of declaring a false
+        // ready that resets the recovery ladder (Round A item 5,
+        // mirroring FFmpeg's VideoSizeZero guard).
+        private async void ScheduleReadyFallback(long seq, bool hasVideoTrack)
+        {
+            await Task.Delay(hasVideoTrack ? OpenTimeout : ReadyFallbackDelay);
             if (seq != _loadSeq || _readySent || Interlocked.Read(ref _openFailedSeq) == seq)
             {
                 return;
             }
-            _readySent = true;
-            Log.Write((hasVideoOutput ? "VLC video track ready" : "VLC ready (no video output yet)") +
-                " [view: " + ProbeViewState() + "]");
-            VideoVisibleChanged?.Invoke(true);
-            Raise("player.ready", new JsonObject());
-        }
-
-        private async void ScheduleReadyFallback(long seq)
-        {
-            await Task.Delay(ReadyFallbackDelay);
-            MarkVideoReady(seq, false);
+            if (!hasVideoTrack)
+            {
+                MarkVideoReady(seq, false);
+                return;
+            }
+            if (Interlocked.Exchange(ref _openFailedSeq, seq) == seq)
+            {
+                return;
+            }
+            Log.Write("VLC ready gate: video track present but no sized video output within " +
+                (int)OpenTimeout.TotalSeconds + "s (VlcDecoderError, class=permanent)");
+            RaiseEnded("error", PlaybackErrorMessage, "VlcDecoderError");
         }
 
         private void RaiseState(string state, string message)
@@ -2494,13 +2590,36 @@ namespace Nuvio.Playback
             Raise("player.state", payload);
         }
 
-        private void RaiseEnded(string reason, string errorMessage)
+        // Round A item 2: minimal VLC classification from state this
+        // class already records — LibVLC gives no error code and
+        // HttpMediaInput exposes no HTTP status, so no status is
+        // claimed here. Played-then-failed (after the internal
+        // reconnects gave up) reads as network/playback (transient:
+        // the ladder retries the same source once); a video output
+        // that existed but never played reads as decoder
+        // (permanent: advance); anything else before Playing is an
+        // open failure of unknown class (legacy ladder order).
+        // Worker thread only, like its callers.
+        private string ClassifyVlcFailure()
+        {
+            if (_hasPlayed) return _vlcBuffering ? "VlcNetworkError" : "VlcPlaybackError";
+            if (_voutCount > 0) return "VlcDecoderError";
+            return "VlcOpenError";
+        }
+
+        private void RaiseEnded(string reason, string errorMessage, string errorKind = null)
         {
             var payload = new JsonObject();
             payload.SetNamedValue("reason", JsonValue.CreateStringValue(reason));
             if (errorMessage != null)
             {
                 payload.SetNamedValue("message", JsonValue.CreateStringValue(errorMessage));
+            }
+            if (reason == "error" && !string.IsNullOrEmpty(errorKind))
+            {
+                payload.SetNamedValue("errorKind", JsonValue.CreateStringValue(errorKind));
+                payload.SetNamedValue("errorClass", JsonValue.CreateStringValue(
+                    PlaybackErrorClassifier.Classify(errorKind, 0)));
             }
             Raise("player.ended", payload);
         }

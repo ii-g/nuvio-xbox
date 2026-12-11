@@ -40,7 +40,22 @@ namespace Nuvio.Services
     {
         public string Reason { get; }
         public string Message { get; }
-        public PlayerEndedEventArgs(string r, string m) { Reason = r; Message = m; }
+        /// <summary>Detailed engine error kind (e.g. OpenTimeout,
+        /// VideoSizeZero, VlcOpenError); null on a natural end.</summary>
+        public string ErrorKind { get; }
+        /// <summary>Recovery routing class: expired | permanent |
+        /// transient | unknown (see PlaybackErrorClassifier).</summary>
+        public string ErrorClass { get; }
+        /// <summary>HTTP status when the engine could see one, else 0.</summary>
+        public int HttpStatus { get; }
+        public PlayerEndedEventArgs(string r, string m, string errorKind = null, string errorClass = null, int httpStatus = 0)
+        {
+            Reason = r;
+            Message = m;
+            ErrorKind = errorKind;
+            ErrorClass = errorClass;
+            HttpStatus = httpStatus;
+        }
     }
 
     internal sealed class PlayerEngineEventArgs : EventArgs
@@ -156,6 +171,24 @@ namespace Nuvio.Services
             _isReady = false;
             _state = "stopped";
             _player.Stop();
+        }
+
+        /// <summary>Forgets remembered engine failures for one URL, so
+        /// the next open of it re-tries FFmpeg in automatic mode. The
+        /// recovery ladder calls this before a same-source retry and
+        /// before a stall reconnect (Round A item 1).</summary>
+        public void ForgetUrl(string url)
+        {
+            _player.ForgetUrl(url);
+        }
+
+        /// <summary>Runs the VLC switch that was deferred behind an
+        /// expired-link refresh. False when there is no deferred
+        /// switch to run; the caller then advances to the next
+        /// source.</summary>
+        public bool TryFallbackToVlc()
+        {
+            return _player.TryFallbackToVlcForCurrent();
         }
 
         public void SetPaused(bool paused)
@@ -319,9 +352,23 @@ namespace Nuvio.Services
                 case "player.ended":
                     _state = "stopped";
                     _isReady = false;
-                    RaiseEnded(new PlayerEndedEventArgs(
+                    // Round A item 2: errorKind/errorClass/httpStatus
+                    // used to die here — only reason+message reached
+                    // the ladder, so it could not tell a transient
+                    // 429 from a permanent 404 or an expired link.
+                    var ended = new PlayerEndedEventArgs(
                         JsonHelpers.GetString(payload, "reason"),
-                        JsonHelpers.GetString(payload, "message")));
+                        JsonHelpers.GetString(payload, "message"),
+                        JsonHelpers.GetString(payload, "errorKind"),
+                        JsonHelpers.GetString(payload, "errorClass"),
+                        JsonHelpers.GetInt(payload, "httpStatus") ?? 0);
+                    if (ended.Reason == "error")
+                    {
+                        Log.Write("Player ended with error (kind=" + (ended.ErrorKind ?? "unknown") +
+                            " class=" + (ended.ErrorClass ?? "unknown") +
+                            (ended.HttpStatus > 0 ? " http=" + ended.HttpStatus : string.Empty) + ")");
+                    }
+                    RaiseEnded(ended);
                     break;
                 case "player.engine":
                     RaiseEngineSwitched(new PlayerEngineEventArgs(

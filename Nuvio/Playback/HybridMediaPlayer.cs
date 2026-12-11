@@ -12,6 +12,96 @@ using Windows.UI.Xaml.Controls;
 namespace Nuvio.Playback
 {
     /// <summary>
+    /// Recovery routing class for a playback failure, shared by both
+    /// engines, the hybrid switch and the ViewModel ladder (Round A).
+    /// The detailed kind stays in "errorKind"; this class is the only
+    /// thing routing decisions read:
+    ///   "expired"   — the link itself was rejected (HTTP 401/403):
+    ///                 refresh/re-resolve the link before any engine
+    ///                 switch or source advance.
+    ///   "permanent" — retrying the same engine on the same link cannot
+    ///                 help (HTTP 404/410, unsupported decoder/source,
+    ///                 no video picture): switch engine or advance
+    ///                 immediately.
+    ///   "transient" — the failure may pass on its own (open timeout,
+    ///                 network error, HTTP 408/428/429/5xx): retry the
+    ///                 same engine on the same source first.
+    ///   "unknown"   — no usable signal: the legacy ladder order
+    ///                 (refresh if credentialed, one same-source retry,
+    ///                 then the next source).
+    /// HTTP status wins over kind when both are known (decoder
+    /// verdicts carry no status, so they classify by kind). Statuses
+    /// are integers only; no URL, header
+    /// value or query string ever reaches this code.
+    /// </summary>
+    internal static class PlaybackErrorClassifier
+    {
+        public const string Expired = "expired";
+        public const string Permanent = "permanent";
+        public const string Transient = "transient";
+        public const string Unknown = "unknown";
+
+        public static string Classify(string errorKind, int httpStatus)
+        {
+            if (httpStatus == 401 || httpStatus == 403) return Expired;
+            if (httpStatus == 404 || httpStatus == 410 || httpStatus == 400) return Permanent;
+            if (httpStatus == 408 || httpStatus == 428 || httpStatus == 429 ||
+                (httpStatus >= 500 && httpStatus < 600)) return Transient;
+            switch (errorKind)
+            {
+                case "OpenTimeout":
+                case "VlcOpenTimeout":
+                case "NetworkError":
+                case "VlcNetworkError":
+                case "VlcPlaybackError":
+                case "VlcRecreationTimeout":
+                    return Transient;
+                case "VideoSizeZero":
+                case "DecodingError":
+                case "SourceNotSupported":
+                case "InvalidSource":
+                case "Unavailable":
+                case "PlayerNotReady":
+                case "VlcDecoderError":
+                case "VlcInvalidSource":
+                case "VlcStartFailed":
+                case "VlcUnavailable":
+                case "BothEnginesFailed":
+                    return Permanent;
+                default:
+                    return Unknown;
+            }
+        }
+
+        /// <summary>True when the URL query carries a credential-shaped
+        /// key (expiry/signature/token/auth): a signed link that can
+        /// expire and can therefore be refreshed. Key names only, never
+        /// values; mirrors PlayerViewModel.UrlLooksCredentialed so the
+        /// hybrid layer can tell "refresh first" from "switch engine"
+        /// without asking the ViewModel.</summary>
+        public static bool UrlLooksCredentialed(string url)
+        {
+            if (string.IsNullOrEmpty(url)) return false;
+            var queryIndex = url.IndexOf('?');
+            if (queryIndex < 0 || queryIndex == url.Length - 1) return false;
+            var query = url.Substring(queryIndex + 1);
+            var fragmentIndex = query.IndexOf('#');
+            if (fragmentIndex >= 0) query = query.Substring(0, fragmentIndex);
+            var keys = new[] { "expires", "exp", "signature", "sig", "token", "auth", "x-amz-signature", "policy", "key-pair-id" };
+            foreach (var pair in query.Split('&'))
+            {
+                var equals = pair.IndexOf('=');
+                var key = (equals >= 0 ? pair.Substring(0, equals) : pair).Trim().ToLowerInvariant();
+                foreach (var credentialed in keys)
+                {
+                    if (key == credentialed) return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Plays streams with FFmpegInteropX first and falls back to LibVLC for the
     /// same source when FFmpeg cannot play it. FFmpeg is the primary engine
     /// (it decodes the containers and codecs WMF rejects — MKV/HEVC/AV1/DTS —
@@ -22,7 +112,10 @@ namespace Nuvio.Playback
     /// events, and a switch is announced with a "player.engine" event so the page
     /// can tell the user playback moved to VLC. A failed engine is remembered per
     /// source URL, so a source FFmpeg already rejected starts with VLC next time,
-    /// and a source both engines rejected is not opened again in this session.
+    /// and a source both engines rejected is not opened again in this session —
+    /// except transient/expired-link failures, which are never remembered, and
+    /// any URL the recovery ladder explicitly forgets (ForgetUrl) before a
+    /// same-source retry, so that retry genuinely re-tries FFmpeg.
     /// LibVLC is only started when a fallback is actually needed, so consoles
     /// that play everything with FFmpeg never pay VLC's memory cost.
     /// NativeMediaPlayer (WMF) is no longer on the playback path; it stays in
@@ -48,6 +141,12 @@ namespace Nuvio.Playback
         private string _pageId;
         private double _lastTimeSeconds;
         private bool _fellBack;
+        // Round A: the primary failure was surfaced to the ViewModel for
+        // an expired-link refresh instead of switching to VLC at once.
+        // Guards against a duplicate primary ended re-surfacing, while
+        // leaving _fellBack false so TryFallbackToVlcForCurrent can
+        // still run the deferred switch if the refresh fails.
+        private bool _expiredFailureSurfaced;
         private string _openEngineMode = "auto";
 
         private readonly HashSet<string> _primaryFailedUrls = new HashSet<string>(StringComparer.Ordinal);
@@ -147,6 +246,57 @@ namespace Nuvio.Playback
                 request.Headers != null && request.Headers.Count > 0;
         }
 
+        /// <summary>
+        /// Forgets every remembered failure for one URL (Round A item 1):
+        /// the next open of this exact link starts from FFmpeg again in
+        /// automatic mode instead of being refused outright
+        /// (_bothFailedUrls) or routed straight to VLC
+        /// (_primaryFailedUrls). The ViewModel ladder calls this before
+        /// a same-source retry and before a stall reconnect, so a retry
+        /// genuinely re-tries the primary engine. Host only in the log;
+        /// the URL itself may carry a token.
+        /// </summary>
+        public void ForgetUrl(string url)
+        {
+            if (string.IsNullOrEmpty(url)) return;
+            var forgotPrimary = _primaryFailedUrls.Remove(url);
+            var forgotBoth = _bothFailedUrls.Remove(url);
+            if (forgotPrimary || forgotBoth)
+            {
+                Log.Write("Forgot remembered playback failure for host " + HostOf(url) +
+                    " (primary=" + forgotPrimary + " both=" + forgotBoth + ")");
+            }
+        }
+
+        /// <summary>
+        /// Engine switch deferred behind an expired-link refresh
+        /// (Round A item 1): when the primary failed with an expired
+        /// credentialed link, TryFallbackToVlc surfaces the failure to
+        /// the ViewModel instead of switching, so the refresh runs
+        /// first. If the refresh cannot produce a new link, the
+        /// ViewModel calls this to run the switch that was deferred —
+        /// refresh precedes the switch, it does not replace it.
+        /// Returns false when there is nothing to switch (no current
+        /// FFmpeg open, already fell back, forced mode, VLC
+        /// unavailable, or an adaptive playlist VLC cannot feed), in
+        /// which case the caller advances to the next source as before.
+        /// </summary>
+        public bool TryFallbackToVlcForCurrent()
+        {
+            if (_disposed || _active != ActiveEngine.Ffmpeg || _fellBack || !_expiredFailureSurfaced) return false;
+            if (_openEngineMode != "auto") return false;
+            if (_currentRequest == null || string.IsNullOrEmpty(_currentRequest.Url)) return false;
+            if (_vlcUnavailable) return false;
+            if (NeedsAdaptiveRedirect(_currentRequest)) return false;
+            _fellBack = true;
+            Log.Write("Expired-link refresh produced no new link; running the deferred VLC fallback for host " +
+                HostOf(_currentRequest.Url) + " at " + Math.Round(_lastTimeSeconds) + "s");
+            RaiseEngine("LibVLC", "FFmpeg could not play this source. Trying VLC…");
+            try { _primary.Stop(); } catch (Exception ex) { Log.Error("Stopping FFmpeg for a VLC fallback failed", ex); }
+            OpenWithVlc(_currentRequest, _lastTimeSeconds, false);
+            return true;
+        }
+
         public void Open(OpenRequest request)
         {
             if (_disposed) throw new ObjectDisposedException(nameof(HybridMediaPlayer));
@@ -154,6 +304,7 @@ namespace Nuvio.Playback
             _pageId = request == null ? null : request.Id;
             _lastTimeSeconds = request == null ? 0 : Math.Max(0, request.StartSeconds);
             _fellBack = false;
+            _expiredFailureSurfaced = false;
             _openEngineMode = Mode(request);
             if (request == null || string.IsNullOrEmpty(request.Url))
             {
@@ -175,7 +326,7 @@ namespace Nuvio.Playback
                     try { _vlc.Stop(); } catch (Exception ex) { Log.Error("Stopping VLC for a failed-source error failed", ex); }
                 }
                 RaiseState("error", "Neither FFmpeg nor VLC could play this stream.");
-                RaiseEnded("error", "Neither FFmpeg nor VLC could play this stream.");
+                RaiseEnded("error", "Neither FFmpeg nor VLC could play this stream.", "BothEnginesFailed");
                 return;
             }
             if (_openEngineMode == "vlc")
@@ -244,14 +395,14 @@ namespace Nuvio.Playback
             if (request == null || string.IsNullOrEmpty(request.Url))
             {
                 RaiseState("error", "This player accepts direct HTTP or HTTPS media links.");
-                RaiseEnded("error", "This player accepts direct HTTP or HTTPS media links.");
+                RaiseEnded("error", "This player accepts direct HTTP or HTTPS media links.", "InvalidSource");
                 return;
             }
             if (_vlcUnavailable)
             {
                 Log.Write("VLC is unavailable; cannot fall back for host " + HostOf(request.Url));
                 RaiseState("error", "FFmpeg could not play this stream, and VLC is unavailable.");
-                RaiseEnded("error", "FFmpeg could not play this stream, and VLC is unavailable.");
+                RaiseEnded("error", "FFmpeg could not play this stream, and VLC is unavailable.", "VlcUnavailable");
                 return;
             }
             _active = ActiveEngine.Vlc;
@@ -323,7 +474,7 @@ namespace Nuvio.Playback
                         Log.Write("Previous player is still shutting down (open cancelled after 5s, oldEpoch=" + oldEpoch + ")");
                         _active = ActiveEngine.None;
                         RaiseState("error", "Previous player is still shutting down.");
-                        RaiseEnded("error", "Previous player is still shutting down.");
+                        RaiseEnded("error", "Previous player is still shutting down.", "VlcRecreationTimeout");
                         return;
                     }
                     Log.Write("VLC player re-created for new open (oldEpoch=" + oldEpoch + " newEpoch=" + _vlc.PlayerEpoch + ")");
@@ -342,7 +493,7 @@ namespace Nuvio.Playback
                 {
                     _active = ActiveEngine.None;
                     RaiseState("error", "VLC could not play this stream.");
-                    RaiseEnded("error", "VLC could not play this stream.");
+                    RaiseEnded("error", "VLC could not play this stream.", "VlcOpenError");
                 }
             }
         }
@@ -551,8 +702,16 @@ namespace Nuvio.Playback
                 var url = _currentRequest == null ? null : _currentRequest.Url;
                 // Only automatic mode remembers failures: a forced-VLC failure
                 // must not poison automatic mode (returning to auto would
-                // refuse a source VLC alone failed) or vice versa.
-                if (_openEngineMode == "auto" && !string.IsNullOrEmpty(url))
+                // refuse a source VLC alone failed) or vice versa. Round A:
+                // a transient or expired-link failure is not remembered
+                // either — the link/engine verdict was not proven, and
+                // remembering it would refuse the ladder's same-source
+                // retry (which also ForgetUrl()s first) and any later
+                // user re-open of a link that may work by then.
+                var vlcClass = ErrorClassOf(payload);
+                if (_openEngineMode == "auto" && !string.IsNullOrEmpty(url) &&
+                    vlcClass != PlaybackErrorClassifier.Transient &&
+                    vlcClass != PlaybackErrorClassifier.Expired)
                 {
                     _bothFailedUrls.Add(url);
                     CapRememberedUrls();
@@ -661,21 +820,54 @@ namespace Nuvio.Playback
                 EventRaised?.Invoke("player.ended", primaryEnded);
                 return;
             }
-            if (_fellBack)
+            if (_fellBack || _expiredFailureSurfaced)
             {
                 EventRaised?.Invoke("player.ended", primaryEnded);
                 return;
             }
-            _fellBack = true;
             var url = _currentRequest == null ? null : _currentRequest.Url;
-            // Only automatic mode remembers a primary failure (see above).
-            if (_openEngineMode == "auto" && !string.IsNullOrEmpty(url))
+            var kind = GetString(primaryEnded, "errorKind");
+            var httpStatus = GetInt(primaryEnded, "httpStatus");
+            var errorClass = ErrorClassOf(primaryEnded);
+            // Round A item 1: an expired credentialed link is refreshed
+            // BEFORE any engine switch — VLC would only hit the same
+            // dead link, and switching first also remembered the URL
+            // against FFmpeg, so the refreshed retry started on VLC.
+            // Surface the failure (kind/class/status intact) to the
+            // ViewModel ladder, which owns the refresh; if the refresh
+            // produces no new link it calls TryFallbackToVlcForCurrent
+            // to run this switch then. A 401/403 on a link with no
+            // credential shape is not surfaced: there is nothing to
+            // refresh, and the rejection may be engine-specific
+            // (headers/User-Agent), so VLC still gets its attempt.
+            // Nothing is remembered: the verdict is about the link,
+            // not about FFmpeg.
+            if (errorClass == PlaybackErrorClassifier.Expired &&
+                PlaybackErrorClassifier.UrlLooksCredentialed(url))
+            {
+                _expiredFailureSurfaced = true;
+                Log.Write("FFmpeg playback failed (" + (kind ?? "unknown") + ", class=expired, http=" + httpStatus +
+                    ") for host " + HostOf(url) + "; surfacing for expired-link refresh before any engine switch");
+                try { _primary.Stop(); } catch (Exception ex) { Log.Error("Stopping FFmpeg for an expired-link refresh failed", ex); }
+                EventRaised?.Invoke("player.ended", primaryEnded);
+                return;
+            }
+            _fellBack = true;
+            // Only automatic mode remembers a primary failure (see
+            // above), and only a permanent/unknown one: a transient
+            // failure (timeout, 428/429/5xx, network) must not route
+            // the ladder's same-source retry straight to VLC — the
+            // retry is meant to re-try FFmpeg first (ForgetUrl in the
+            // ladder is the second half of that guarantee).
+            if (_openEngineMode == "auto" && !string.IsNullOrEmpty(url) &&
+                errorClass != PlaybackErrorClassifier.Transient &&
+                errorClass != PlaybackErrorClassifier.Expired)
             {
                 _primaryFailedUrls.Add(url);
                 CapRememberedUrls();
             }
-            var kind = GetString(primaryEnded, "errorKind");
-            Log.Write("FFmpeg playback failed (" + (kind ?? "unknown") + ") for host " + HostOf(url) +
+            Log.Write("FFmpeg playback failed (" + (kind ?? "unknown") + ", class=" + errorClass +
+                (httpStatus > 0 ? ", http=" + httpStatus : string.Empty) + ") for host " + HostOf(url) +
                 "; falling back to VLC at " + Math.Round(_lastTimeSeconds) + "s");
             if (_vlcUnavailable)
             {
@@ -687,10 +879,12 @@ namespace Nuvio.Playback
             // (VLC forwards only User-Agent/Referer, and the same source
             // already failed with the engine that sends them). Warn loudly
             // and end without a retry instead of a second silent failure.
+            // The primary kind/class/status ride along so the ladder
+            // still routes by them instead of by a bare message.
             if (NeedsAdaptiveRedirect(_currentRequest))
             {
                 Log.Write("Skipping VLC fallback for adaptive playlist with custom headers (FFmpeg already failed; VLC forwards only User-Agent/Referer) — host " + HostOf(url));
-                RaiseEnded("error", GetString(primaryEnded, "message"));
+                RaiseEnded("error", GetString(primaryEnded, "message"), kind, httpStatus);
                 return;
             }
             RaiseEngine("LibVLC", "FFmpeg could not play this source. Trying VLC…");
@@ -731,12 +925,34 @@ namespace Nuvio.Playback
             Raise("player.state", payload);
         }
 
-        private void RaiseEnded(string reason, string message)
+        private void RaiseEnded(string reason, string message, string errorKind = null, int httpStatus = 0)
         {
             var payload = new JsonObject();
             payload.SetNamedValue("reason", JsonValue.CreateStringValue(reason));
             if (message != null) payload.SetNamedValue("message", JsonValue.CreateStringValue(message));
+            // Round A item 2: classification rides every error ended, so
+            // PlayerService and the ViewModel ladder route by class
+            // instead of by message text.
+            if (reason == "error" && !string.IsNullOrEmpty(errorKind))
+            {
+                payload.SetNamedValue("errorKind", JsonValue.CreateStringValue(errorKind));
+                payload.SetNamedValue("errorClass",
+                    JsonValue.CreateStringValue(PlaybackErrorClassifier.Classify(errorKind, httpStatus)));
+                if (httpStatus > 0)
+                    payload.SetNamedValue("httpStatus", JsonValue.CreateNumberValue(httpStatus));
+            }
             Raise("player.ended", payload);
+        }
+
+        /// <summary>The routing class of an engine ended payload: the
+        /// engine's own "errorClass" when present, else classified here
+        /// from kind+status (older payload shapes stay routable).</summary>
+        private static string ErrorClassOf(JsonObject payload)
+        {
+            var errorClass = GetString(payload, "errorClass");
+            if (!string.IsNullOrEmpty(errorClass)) return errorClass;
+            return PlaybackErrorClassifier.Classify(
+                GetString(payload, "errorKind"), GetInt(payload, "httpStatus"));
         }
 
         private void Raise(string type, JsonObject payload)
@@ -749,6 +965,12 @@ namespace Nuvio.Playback
         {
             var value = payload.GetNamedValue(name, JsonValue.CreateNullValue());
             return value.ValueType == JsonValueType.String ? value.GetString() : null;
+        }
+
+        private static int GetInt(JsonObject payload, string name)
+        {
+            var value = payload.GetNamedValue(name, JsonValue.CreateNullValue());
+            return value.ValueType == JsonValueType.Number ? (int)value.GetNumber() : 0;
         }
 
         // Host only, never the path or query: stream URLs may carry tokens.

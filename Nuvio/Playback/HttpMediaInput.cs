@@ -45,6 +45,10 @@ namespace Nuvio.Playback
         private bool _supportsRanges;
         private bool _aborted;
         private bool _retriedRead;
+        // Simple-UA fallback (428/403) is logged once per input: seeks and
+        // read-resumes re-enter OpenAt, and their failure logging is
+        // already throttled — the UA lines must not flood past it.
+        private bool _loggedSimpleUserAgent;
         // 6.1b: a 416 in Seek retries from byte 0 once (see Seek). The
         // input is created fresh per source, so no explicit reset.
         private bool _retriedFromZeroOn416;
@@ -395,24 +399,41 @@ namespace Nuvio.Playback
             SetInputOp("OpenAt");
             try
             {
-                var request = new HttpRequestMessage(HttpMethod.Get, _uri);
-                request.Headers.TryAppendWithoutValidation("Range", "bytes=" + offset + "-");
-                var hasUserAgent = false;
-                foreach (var header in _headers)
+                // 428/403 simple-UA fallback (see UserAgentFallback): a
+                // remembered host starts simple, overriding even a
+                // stream-supplied UA; otherwise one immediate retry with
+                // the simple UA, remembered only if that retry is not
+                // itself 428/403. This path's default UA is browser-like
+                // (DefaultUserAgent), so the rejection this guards
+                // against is real here even without supplied headers.
+                var requestHost = _uri.Host;
+                var useSimpleUserAgent = UserAgentFallback.IsRemembered(requestHost);
+                if (useSimpleUserAgent && !_loggedSimpleUserAgent)
                 {
-                    if (string.IsNullOrWhiteSpace(header.Key) || header.Key.Equals("Range", StringComparison.OrdinalIgnoreCase))
+                    _loggedSimpleUserAgent = true;
+                    Log.Write("Host " + requestHost + " rejected the previous User-Agent earlier this session; using simple User-Agent " + UserAgentFallback.SimpleUserAgent + " from the start");
+                }
+                var response = SendOpenRequest(offset, useSimpleUserAgent);
+                if (UserAgentFallback.IsUserAgentRejection((int)response.StatusCode) &&
+                    !useSimpleUserAgent &&
+                    !SuppliedUserAgentIsSimple())
+                {
+                    var rejectedStatus = (int)response.StatusCode;
+                    var rejectedFinalHost = FinalHost(response);
+                    response.Dispose();
+                    if (!_loggedSimpleUserAgent)
                     {
-                        continue;
+                        _loggedSimpleUserAgent = true;
+                        Log.Write("VLC stream request for host " + requestHost + " returned HTTP " + rejectedStatus + "; retrying once with simple User-Agent " + UserAgentFallback.SimpleUserAgent);
                     }
-                    hasUserAgent |= header.Key.Equals("User-Agent", StringComparison.OrdinalIgnoreCase);
-                    request.Headers.TryAppendWithoutValidation(header.Key, header.Value ?? string.Empty);
+                    response = SendOpenRequest(offset, true);
+                    if (!UserAgentFallback.IsUserAgentRejection((int)response.StatusCode))
+                    {
+                        UserAgentFallback.Remember(requestHost);
+                        UserAgentFallback.Remember(rejectedFinalHost);
+                        UserAgentFallback.Remember(FinalHost(response));
+                    }
                 }
-                if (!hasUserAgent)
-                {
-                    request.Headers.TryAppendWithoutValidation("User-Agent", DefaultUserAgent);
-                }
-                var sendTask = Client.SendRequestAsync(request, HttpCompletionOption.ResponseHeadersRead).AsTask(_cts.Token);
-                var response = WaitBounded(sendTask, "OpenAt", offset);
                 if (!response.IsSuccessStatusCode)
                 {
                     // 6.1b: tell a 416 apart from any other failure before
@@ -481,6 +502,67 @@ namespace Nuvio.Playback
             {
                 SetInputOp("Idle");
             }
+        }
+
+        // One GET for OpenAt. With useSimpleUserAgent the stream's own
+        // User-Agent header (if any) is dropped and the simple UA sent
+        // instead; every other header is sent exactly as before.
+        private HttpResponseMessage SendOpenRequest(ulong offset, bool useSimpleUserAgent)
+        {
+            var request = new HttpRequestMessage(HttpMethod.Get, _uri);
+            request.Headers.TryAppendWithoutValidation("Range", "bytes=" + offset + "-");
+            var hasUserAgent = false;
+            foreach (var header in _headers)
+            {
+                if (string.IsNullOrWhiteSpace(header.Key) || header.Key.Equals("Range", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                if (header.Key.Equals("User-Agent", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasUserAgent = true;
+                    if (useSimpleUserAgent)
+                    {
+                        continue;
+                    }
+                }
+                request.Headers.TryAppendWithoutValidation(header.Key, header.Value ?? string.Empty);
+            }
+            if (useSimpleUserAgent)
+            {
+                request.Headers.TryAppendWithoutValidation("User-Agent", UserAgentFallback.SimpleUserAgent);
+            }
+            else if (!hasUserAgent)
+            {
+                request.Headers.TryAppendWithoutValidation("User-Agent", DefaultUserAgent);
+            }
+            var sendTask = Client.SendRequestAsync(request, HttpCompletionOption.ResponseHeadersRead).AsTask(_cts.Token);
+            return WaitBounded(sendTask, "OpenAt", offset);
+        }
+
+        // True when retrying with the simple UA would resend the exact UA
+        // the stream already supplied, so the retry could not help.
+        private bool SuppliedUserAgentIsSimple()
+        {
+            foreach (var header in _headers)
+            {
+                if (header.Key != null &&
+                    header.Key.Equals("User-Agent", StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(header.Value, UserAgentFallback.SimpleUserAgent, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Host that actually answered, after redirects (Microsoft Learn:
+        // Windows.Web.Http HttpResponseMessage.RequestMessage points at
+        // the final request message). Host only, never the full URL.
+        private static string FinalHost(HttpResponseMessage response)
+        {
+            var requestUri = response.RequestMessage == null ? null : response.RequestMessage.RequestUri;
+            return requestUri == null ? null : requestUri.Host;
         }
 
         private void CloseResponse()
