@@ -1761,6 +1761,31 @@ namespace Nuvio.ViewModels
             _scrubTarget = Math.Max(0, Math.Min(max, baseTime + direction * step));
             IsScrubbing = true;
             RenderTimeline();
+            // Throttled press log: every fresh press, plus the first
+            // repeat and each step-tier change of a hold (repeat 9 -> 30s,
+            // repeat 21 -> 60s) — never one line per 110ms repeat.
+            if (!repeat || _scrubRepeat == 1 || _scrubRepeat == 9 || _scrubRepeat == 21)
+            {
+                Log.Write("Player scrub: dir=" + (direction > 0 ? "+1" : "-1")
+                    + " repeat=" + _scrubRepeat
+                    + " step=" + step + "s"
+                    + " target=" + _scrubTarget.Value.ToString("F1", CultureInfo.InvariantCulture) + "s"
+                    + (repeat ? " commit=debounced" : " commit=immediate"));
+            }
+            if (!repeat)
+            {
+                // A single tap is a jump, not a preview: commit now
+                // (including any target a just-released hold left
+                // pending, which this press already accumulated onto).
+                // The 700ms accumulation below applies only once
+                // held repeats start, so a hold still scrubs in
+                // preview and commits once, on release + ScrubCommitMs
+                // or OK; Back still cancels that pending target.
+                // repeat comes from ControllerBridge via PlayerPage:
+                // false on the initial press, true on held repeats.
+                CommitScrub();
+                return;
+            }
             StopTimer(_scrubTimer);
             _scrubTimer.Interval = TimeSpan.FromMilliseconds(ScrubCommitMs);
             _scrubTimer.Start();

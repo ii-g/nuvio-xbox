@@ -46,6 +46,17 @@ namespace Nuvio.Views
         // D4: the menu dialog currently shown by ShowMenuDialogAsync, if any —
         // tracked so a programmatic navigation can hide it first.
         private ContentDialog _currentMenuDialog;
+        // UI heartbeat (log-only): a 1s DispatcherTimer while this page
+        // is active; only gaps over the threshold are logged, so a
+        // healthy session stays silent and a UI-thread block shows up
+        // as one line with its length. DispatcherTimer ticks on the UI
+        // thread (Microsoft Learn, Windows.UI.Xaml.DispatcherTimer,
+        // since 10.0.10240.0; same pattern as FfmpegPlayer's heartbeat),
+        // so a late tick measures exactly the block being hunted.
+        private DispatcherTimer _uiHeartbeatTimer;
+        private DateTime _uiHeartbeatLastTick;
+        private const int UiHeartbeatIntervalMs = 1000;
+        private const int UiHeartbeatGapThresholdMs = 2000;
 
         public PlayerPage()
         {
@@ -108,6 +119,7 @@ namespace Nuvio.Views
                 return;
             }
             if (shell != null) shell.SetVideoVisible(true);
+            StartUiHeartbeat();
             _viewModel.Init(_navigationParam);
             UpdateOsdVisibility();
             ApplySubtitleStyle();
@@ -122,9 +134,57 @@ namespace Nuvio.Views
         protected override void OnNavigatedFrom(Windows.UI.Xaml.Navigation.NavigationEventArgs e)
         {
             base.OnNavigatedFrom(e);
+            StopUiHeartbeat();
             var shell = MainPage.Current;
             if (shell != null) shell.SetVideoVisible(false);
             _viewModel.Dispose();
+        }
+
+        private void StartUiHeartbeat()
+        {
+            try
+            {
+                if (_uiHeartbeatTimer == null)
+                {
+                    _uiHeartbeatTimer = new DispatcherTimer();
+                    _uiHeartbeatTimer.Interval = TimeSpan.FromMilliseconds(UiHeartbeatIntervalMs);
+                    _uiHeartbeatTimer.Tick += OnUiHeartbeatTick;
+                }
+                // Baseline reset on every arrival, so time spent on
+                // other pages (timer stopped) never reads as a gap.
+                _uiHeartbeatLastTick = DateTime.UtcNow;
+                _uiHeartbeatTimer.Start();
+            }
+            catch (Exception ex)
+            {
+                Log.Write("UI heartbeat could not start: " + ex.GetType().Name);
+            }
+        }
+
+        private void StopUiHeartbeat()
+        {
+            try
+            {
+                if (_uiHeartbeatTimer != null)
+                {
+                    _uiHeartbeatTimer.Stop();
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Write("UI heartbeat could not stop: " + ex.GetType().Name);
+            }
+        }
+
+        private void OnUiHeartbeatTick(object sender, object e)
+        {
+            var now = DateTime.UtcNow;
+            var gapMs = (int)(now - _uiHeartbeatLastTick).TotalMilliseconds;
+            _uiHeartbeatLastTick = now;
+            if (gapMs > UiHeartbeatGapThresholdMs)
+            {
+                Log.Write("UI heartbeat gap=" + gapMs + "ms (expected " + UiHeartbeatIntervalMs + "ms)");
+            }
         }
 
         // ---------- Arrival focus (IArrivalFocus, router-owned) ----------

@@ -102,6 +102,93 @@ namespace Nuvio.Diagnostics
         }
 
         /// <summary>
+        /// One-line memory/thread counter snapshot for the VLC open/exit/
+        /// re-create cycle, so a rising baseline across cycles (native
+        /// threads or handles left behind by a dispose/re-create) is
+        /// visible in one log. Log-only: every counter is read in its own
+        /// try/catch and reported as n/a when the platform refuses it, so
+        /// instrumentation can never break playback. APIs, verified
+        /// against Microsoft Learn: Windows.System.MemoryManager
+        /// AppMemoryUsage/AppMemoryUsageLimit/AppMemoryUsageLevel (UWP,
+        /// since 10.0.10240.0, already used by FfmpegPlayer);
+        /// GC.GetTotalMemory(false) (UWP 10.0; false so no collection is
+        /// forced); ThreadPool.GetMaxThreads/GetAvailableThreads and
+        /// Process.GetCurrentProcess/Threads/HandleCount (.NET Standard
+        /// 2.0, which the UWP .NET Core 6.2.14 package implements — the
+        /// Process counters may still be refused inside the AppContainer
+        /// at runtime, hence the per-counter n/a). poolBusy is
+        /// max-available per Microsoft Learn's GetAvailableThreads
+        /// definition. No URLs or tokens: context is a fixed label.
+        /// </summary>
+        public static void Counters(string context)
+        {
+            string appMem;
+            try
+            {
+                var usageMb = Windows.System.MemoryManager.AppMemoryUsage / (1024 * 1024);
+                var limitMb = Windows.System.MemoryManager.AppMemoryUsageLimit / (1024 * 1024);
+                appMem = usageMb + "MB/" + limitMb + "MB level=" + Windows.System.MemoryManager.AppMemoryUsageLevel;
+            }
+            catch (Exception)
+            {
+                appMem = "n/a";
+            }
+
+            string gcHeap;
+            try
+            {
+                gcHeap = (GC.GetTotalMemory(false) / (1024 * 1024)) + "MB";
+            }
+            catch (Exception)
+            {
+                gcHeap = "n/a";
+            }
+
+            var threads = "n/a";
+            var handles = "n/a";
+            try
+            {
+                using (var process = Process.GetCurrentProcess())
+                {
+                    // Threads/HandleCount report the most recently
+                    // refreshed values; Refresh first (Microsoft Learn).
+                    process.Refresh();
+                    try { threads = process.Threads.Count.ToString(); }
+                    catch (Exception) { threads = "n/a"; }
+                    try { handles = process.HandleCount.ToString(); }
+                    catch (Exception) { handles = "n/a"; }
+                }
+            }
+            catch (Exception)
+            {
+                threads = "n/a";
+                handles = "n/a";
+            }
+
+            string pool;
+            try
+            {
+                int maxWorker, maxIo, availWorker, availIo;
+                ThreadPool.GetMaxThreads(out maxWorker, out maxIo);
+                ThreadPool.GetAvailableThreads(out availWorker, out availIo);
+                var busyWorker = Math.Max(0, maxWorker - availWorker);
+                var busyIo = Math.Max(0, maxIo - availIo);
+                pool = "poolBusy=" + busyWorker + "+" + busyIo +
+                    " poolAvail=" + availWorker + "+" + availIo;
+            }
+            catch (Exception)
+            {
+                pool = "poolBusy=n/a poolAvail=n/a";
+            }
+
+            Write("Counters (" + context + "): appMem=" + appMem +
+                " gcHeap=" + gcHeap +
+                " threads=" + threads +
+                " handles=" + handles +
+                " " + pool);
+        }
+
+        /// <summary>
         /// Blocks until every line queued before this call has been appended to the file
         /// (or dropped by the size cap / a failed append), up to a bounded wait. For moments
         /// where the log must be on disk before it is read back, shared, or the app exits.

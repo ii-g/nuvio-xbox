@@ -151,9 +151,10 @@ namespace Nuvio.Playback
 
         private readonly HashSet<string> _primaryFailedUrls = new HashSet<string>(StringComparer.Ordinal);
         private readonly HashSet<string> _bothFailedUrls = new HashSet<string>(StringComparer.Ordinal);
-        // Per-film VLC recreation gate: an open that needs a fresh LibVLC
-        // waits here until the new player publishes (epoch rise) or 5s
-        // pass. Set before the view reload is requested; completed by the
+        // Conditional VLC recreation gate: an open whose previous stop
+        // was poisoned/abandoned needs a fresh LibVLC and waits here
+        // until the new player publishes (epoch rise) or 5s pass. Set
+        // before the view reload is requested; completed by the
         // MediaPlayerCreated handler in EnsureVlc.
         private TaskCompletionSource<bool> _vlcRecreationGate;
         private long _vlcRecreationGateEpoch;
@@ -169,10 +170,11 @@ namespace Nuvio.Playback
 
         /// <summary>
         /// Raised on the UI thread when a new film opens on VLC after a
-        /// previous VLC film: the MainPage must unload and reload the
-        /// VideoView so the new LibVLC renders into a fresh swap chain.
-        /// The open waits for the re-creation (see OpenWithVlc) instead of
-        /// playing on the old chain.
+        /// poisoned/abandoned previous stop: the MainPage must unload
+        /// and reload the VideoView so the new LibVLC renders into a
+        /// fresh swap chain. The open waits for the re-creation (see
+        /// OpenWithVlc) instead of playing on the old chain. A clean
+        /// previous stop raises nothing: the surface is reused.
         /// </summary>
         public event Action<long> VlcVideoSurfaceReloadForOpenRequested;
 
@@ -429,27 +431,31 @@ namespace Nuvio.Playback
             var _ = OpenVlcAfterRecreationGateAsync(vlcRequest, request, announce);
         }
 
-        /// <summary>Per-film VLC recreation gate: when VLC has played a
-        /// film before, the previous LibVLC/surface may be poisoned by a
-        /// stuck stop, so a new film opens on a fresh LibVLC on a fresh
-        /// swap chain. Stops the old player, asks the MainPage to reload
-        /// the VideoView, and waits up to 5s for the new player to publish
-        /// (epoch rise). The first VLC open skips the gate entirely. A
-        /// timeout cancels the open with a visible error instead of playing
-        /// on the old chain — the recovery ladder then moves to the next
-        /// source as for any other open failure.</summary>
+        /// <summary>Conditional VLC recreation gate: when a previous VLC
+        /// film exists, it is stopped first and the stop's outcome
+        /// decides. A clean stop reuses LibVLC, the MediaPlayer and the
+        /// surface — no reload, no re-create. Only a poisoned/abandoned
+        /// stop (or a surface replacement / recreation already pending
+        /// from one) opens the new film on a fresh LibVLC on a fresh
+        /// swap chain: asks the MainPage to reload the VideoView and
+        /// waits up to 5s for the new player to publish (epoch rise).
+        /// The first VLC open skips the gate entirely. A timeout cancels
+        /// the open with a visible error instead of playing on the old
+        /// chain — the recovery ladder then moves to the next source as
+        /// for any other open failure.</summary>
         private async Task OpenVlcAfterRecreationGateAsync(OpenRequest vlcRequest, OpenRequest originalRequest, bool announce)
         {
             try
             {
-                if (_vlc != null && _vlc.HasEverPlayed)
+                if (_vlc != null && _vlc.NeedsStopCheckBeforeOpen &&
+                    await StopPreviousVlcAndCheckRecreationAsync(originalRequest))
                 {
                     var oldEpoch = _vlc.PlayerEpoch;
                     Log.Write("VLC player recreation requested for new open (oldEpoch=" + oldEpoch + ")");
-                    // Stop the previous film first: the worker must be idle
-                    // when the new swap-chain options arrive, or the
-                    // re-create defers to the next Stop/Open.
-                    try { _vlc.Stop(); } catch (Exception ex) { Log.Error("Stopping VLC for recreation failed", ex); }
+                    // The probe above already stopped the previous film:
+                    // the worker queue is idle when the new swap-chain
+                    // options arrive, or the re-create defers to the
+                    // next Stop/Open.
                     _vlc.RequestRecreationOnNextOpen();
                     var gate = new TaskCompletionSource<bool>();
                     _vlcRecreationGate = gate;
@@ -498,6 +504,44 @@ namespace Nuvio.Playback
             }
         }
 
+        /// <summary>Stops the previous VLC film and reports whether the
+        /// new open must re-create LibVLC/surface instead of reusing
+        /// them (see VlcPlayer.StopAndCheckRecreationAsync). The probe
+        /// is bounded at 5s: a worker that cannot answer in that time
+        /// is treated as suspect and recreation is requested, so reuse
+        /// only ever happens on a proven clean stop. A superseded open
+        /// reports false; the caller's supersede check then drops it
+        /// without opening.</summary>
+        private async Task<bool> StopPreviousVlcAndCheckRecreationAsync(OpenRequest originalRequest)
+        {
+            var oldEpoch = _vlc.PlayerEpoch;
+            try
+            {
+                var probe = _vlc.StopAndCheckRecreationAsync();
+                var completed = await Task.WhenAny(probe, Task.Delay(TimeSpan.FromSeconds(5)));
+                if (_disposed || _active != ActiveEngine.Vlc || !ReferenceEquals(_currentRequest, originalRequest))
+                {
+                    return false;
+                }
+                if (!ReferenceEquals(completed, probe))
+                {
+                    Log.Write("VLC stop check did not complete within 5s; recreating instead of reusing (oldEpoch=" + oldEpoch + ")");
+                    return true;
+                }
+                if (!probe.Result)
+                {
+                    Log.Write("VLC player reused for new open (previous stop clean, epoch=" + oldEpoch + ")");
+                }
+                return probe.Result;
+            }
+            catch (Exception ex)
+            {
+                Log.Error("Stopping VLC before the recreation check failed", ex);
+                return !_disposed && _active == ActiveEngine.Vlc &&
+                    ReferenceEquals(_currentRequest, originalRequest);
+            }
+        }
+
         /// <summary>Decisive decoder check (diagnostic only): logs the
         /// actual decoder of whichever engine is currently active, at a
         /// slow-playback moment (the ViewModel's stall trip). No-op when
@@ -522,7 +566,7 @@ namespace Nuvio.Playback
             _vlc.EventRaised += OnVlcEvent;
             _vlc.MediaPlayerCreated += mediaPlayer =>
             {
-                // Generation guard (per-film recreation): the re-create
+                // Generation guard (conditional recreation): the re-create
                 // publishes a new player asynchronously, so a stale event
                 // queued behind a newer re-create must never attach the
                 // view to the old player.
@@ -539,7 +583,7 @@ namespace Nuvio.Playback
                 var boundToOld = abandoned != null && _vlcView != null && ReferenceEquals(_vlcView.MediaPlayer, abandoned);
                 Log.Write("VLC VideoView MediaPlayer " + (_vlcView == null ? "not attached (no view)" : "attached") +
                     " (stop=" + stop + " newEpoch=" + _vlc.PlayerEpoch + " viewBoundToNew=" + boundToNew + " viewBoundToOld=" + boundToOld + ")");
-                // Per-film recreation gate: the re-create is done once the
+                // Conditional recreation gate: the re-create is done once the
                 // new player publishes — complete it only for the epoch
                 // this gate waited for.
                 var gate = _vlcRecreationGate;

@@ -635,8 +635,9 @@ namespace Nuvio
         // VideoView — Unloaded destroys its swap chain inside LibVLCSharp —
         // and reload it, so the next LibVLC instance renders into a fresh
         // chain instead of the one the abandoned vout still references.
-        // The same core also serves per-film recreation (reason="open"):
-        // a new film opens on a fresh chain before the open proceeds.
+        // The same core also serves conditional recreation (reason="open"):
+        // after a poisoned/abandoned stop, a new film opens on a fresh
+        // chain before the open proceeds; a clean stop reuses the view.
         // Runs on the UI thread (raised through the hybrid player's
         // dispatcher). If the unload itself fails, layer 2 stops here:
         // the old view is left in place and the failure is logged, so
@@ -650,9 +651,10 @@ namespace Nuvio
             ReloadVlcVideoViewCore("abandoned-stop", stopSeq, epoch);
         }
 
-        // Per-film recreation: a new film opens on VLC, so the view is
-        // reloaded for a fresh swap chain before the open proceeds. The
-        // open waits on its gate (see HybridMediaPlayer) for the new
+        // Conditional recreation: the previous stop was poisoned/abandoned,
+        // so the view is reloaded for a fresh swap chain before the open
+        // proceeds. The open waits on its gate (see HybridMediaPlayer)
+        // for the new
         // LibVLC to publish after the new Initialized event delivers its
         // swap-chain options.
         private void ReloadVlcVideoViewForOpen(long epoch)

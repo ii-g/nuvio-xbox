@@ -113,6 +113,13 @@ namespace Nuvio.Playback
         private MediaPlayer _lastAbandonedPlayer;
         // Detach (step 2a, layer 1) is requested once per abandoned epoch.
         private long _lastDetachEpoch = -1;
+        // A detach was requested for the live player and no replacement
+        // player has published since: the VideoView no longer holds the
+        // live player, so reusing it would play with no view attached.
+        // Set with the detach request; cleared when a new player
+        // publishes (CreateLibVlc / RecreatePlayer), whose
+        // MediaPlayerCreated re-attaches the view.
+        private bool _detachRequestedForLivePlayer;
         // Layer 2 (step 2a): replace the surface after a stop outran
         // StopGrace with a live vout — the abandoned vout keeps
         // referencing the old swap chain, which is the black-screen
@@ -128,15 +135,16 @@ namespace Nuvio.Playback
         // are awaited: ApplySwapChainOptionsOnWorker routes them to the
         // layer-2 re-create instead of the idle-only MaybeRecreate.
         private bool _surfaceReplacementPending;
-        // Per-film recreation: set when a new film opens on VLC (see
+        // Conditional recreation: set when a new film opens on VLC and
+        // the previous stop left the player/surface suspect (see
         // RequestRecreationOnNextOpen). The next swap-chain options
         // arrival routes to the same layer-2 re-create — but this flag is
-        // a plain open decision, not gated by ReplaceSurfaceOnAbandonedStop:
-        // every new film gets a fresh LibVLC on a
-        // fresh swap chain, so a poisoned surface never outlives its film.
+        // a plain open decision, not gated by ReplaceSurfaceOnAbandonedStop.
+        // A clean previous stop sets neither this flag nor a surface
+        // replacement: LibVLC, the MediaPlayer and the surface are reused.
         private bool _recreateOnNextOpen;
         // True once VLC has played any film in this app lifetime (sticky:
-        // the first VLC open skips the recreation gate — there is no
+        // the first VLC open skips the stop check — there is no
         // previous surface to escape from).
         private bool _everPlayed;
         // LibVLC instance parked for the stop thread: the layer-2 re-create
@@ -313,10 +321,26 @@ namespace Nuvio.Playback
             get { return Interlocked.Read(ref _playerEpoch); }
         }
 
-        /// <summary>True once VLC has played any film in this app lifetime.</summary>
-        internal bool HasEverPlayed
+        /// <summary>True when a previous VLC film (or a pending surface
+        /// replacement / recreation request left by one) exists, so the
+        /// next open must stop it and check whether recreation is
+        /// required before reusing LibVLC. False for a fresh instance
+        /// that never played: its first open must not stop it (LibVLC
+        /// may still be starting, and Open waits for that itself).</summary>
+        internal bool NeedsStopCheckBeforeOpen
         {
-            get { return _everPlayed; }
+            get
+            {
+                if (_everPlayed || _surfaceReplacementPending || _recreateOnNextOpen ||
+                    _detachRequestedForLivePlayer)
+                {
+                    return true;
+                }
+                lock (_stopLock)
+                {
+                    return _playerPoisoned || (_stopPlayer != null && _stopPlayer == _mediaPlayer);
+                }
+            }
         }
 
         /// <summary>The live MediaPlayer, for the hybrid player's attach guard.</summary>
@@ -326,11 +350,47 @@ namespace Nuvio.Playback
         }
 
         /// <summary>Asks the next swap-chain options arrival to re-create
-        /// LibVLC on the fresh chain (per-film recreation). Set by the
-        /// hybrid player before it reloads the VideoView for a new open.</summary>
+        /// LibVLC on the fresh chain (conditional recreation). Set by the
+        /// hybrid player before it reloads the VideoView for a new open
+        /// whose previous stop was poisoned/abandoned.</summary>
         internal void RequestRecreationOnNextOpen()
         {
             _recreateOnNextOpen = true;
+        }
+
+        /// <summary>Stops the previous film and reports, on the worker
+        /// queue behind that stop, whether the next open must re-create
+        /// LibVLC on a fresh swap chain instead of reusing the current
+        /// instance. Recreation is required only when the stop left the
+        /// live player abandoned (a stop still owns it), the VideoView
+        /// was detached from it, a surface replacement is still
+        /// pending, or a recreation was already requested. A clean stop
+        /// reuses LibVLC, the MediaPlayer and the surface. The probe
+        /// runs after the stop lambda, so an abandon that happens
+        /// during this stop is already recorded when it reads the
+        /// flags.</summary>
+        internal Task<bool> StopAndCheckRecreationAsync()
+        {
+            Stop();
+            var completion = new TaskCompletionSource<bool>();
+            Enqueue(() => completion.TrySetResult(RecreationRequiredOnWorker()));
+            return completion.Task;
+        }
+
+        // Worker. See StopAndCheckRecreationAsync. A poison flag whose
+        // stop no longer owns the live player (the player was already
+        // replaced, or the stop returned after replacement) does not
+        // require recreation: the live player is fresh, and a still
+        // suspect surface is covered by the pending-replacement check.
+        private bool RecreationRequiredOnWorker()
+        {
+            bool livePlayerStuck;
+            lock (_stopLock)
+            {
+                livePlayerStuck = _stopPlayer != null && _stopPlayer == _mediaPlayer;
+            }
+            return livePlayerStuck || _detachRequestedForLivePlayer ||
+                _surfaceReplacementPending || _recreateOnNextOpen;
         }
 
         /// <summary>Stop that last abandoned a player (-1 when none).</summary>
@@ -517,6 +577,8 @@ namespace Nuvio.Playback
                 Log.Write("LibVLC re-create deferred: a stop is still running");
                 return;
             }
+            Log.Counters("vlc-recreate-before epoch=" + Interlocked.Read(ref _playerEpoch));
+            var recreateStarted = DateTime.UtcNow;
             if (_libVlc != null)
             {
                 _libVlc.Log -= OnLibVlcLog;
@@ -531,6 +593,8 @@ namespace Nuvio.Playback
             // _ready stays set and _initStarted stays 1: creation below runs synchronously on
             // this queue, so any Open queued after this sees the new instance without waiting.
             CreateLibVlc(stored);
+            Log.Counters("vlc-recreate-after epoch=" + Interlocked.Read(ref _playerEpoch) +
+                " took=" + (int)(DateTime.UtcNow - recreateStarted).TotalMilliseconds + "ms");
         }
 
         // Worker. Layer 2 of step 2a: re-creates LibVLC on the swap chain
@@ -597,6 +661,8 @@ namespace Nuvio.Playback
                     _abandonedLibVlcPlayer = oldPlayer;
                 }
             }
+            Log.Counters("vlc-recreate-before epoch=" + epochAtStart + " parked=" + parkOldInstance);
+            var recreateStarted = DateTime.UtcNow;
             if (oldLibVlc != null)
             {
                 oldLibVlc.Log -= OnLibVlcLog;
@@ -656,6 +722,8 @@ namespace Nuvio.Playback
                 // reports it instead of staying silent.
                 Log.Write("LibVLC re-create on new swap chain failed (epoch=" + epochAtStart + ")");
             }
+            Log.Counters("vlc-recreate-after epoch=" + Interlocked.Read(ref _playerEpoch) +
+                " took=" + (int)(DateTime.UtcNow - recreateStarted).TotalMilliseconds + "ms");
         }
 
         // Runs on a worker thread: Initialize's Task.Run, or the serial worker queue for a
@@ -693,6 +761,8 @@ namespace Nuvio.Playback
                 // sightings do not carry over (see _lastDecoderModule).
                 _lastDecoderModule = null;
                 Interlocked.Increment(ref _playerEpoch);
+                // The new player publishes below and re-attaches the view.
+                _detachRequestedForLivePlayer = false;
                 Subscribe(_mediaPlayer);
                 _libVlc.Log += OnLibVlcLog;
                 lock (_swapChainLock)
@@ -775,6 +845,7 @@ namespace Nuvio.Playback
             }
 
             Log.Write("Open " + Log.DescribeUrl(request.Url) + (request.StartSeconds > 0 ? " at " + Math.Round(request.StartSeconds) + "s" : ""));
+            Log.Counters("vlc-open epoch=" + Interlocked.Read(ref _playerEpoch));
             RaiseState("opening", null);
             // The open watchdog is independent of the worker queue: it must
             // still fire when the queued lambda below never runs.
@@ -814,6 +885,14 @@ namespace Nuvio.Playback
                 // for the previous load; its generation no longer matches.
                 _reconnectPendingGeneration = 0;
                 _lastAudioFormatLog = null;
+                // Reuse resets: a clean-stop open now reuses the LibVLC
+                // instance a fresh one used to replace, so the per-instance
+                // diagnostics reset per film instead — the decoder-module
+                // sighting must not be attributed to this film, and the
+                // vlc log cap must not stay exhausted from earlier films.
+                _lastDecoderModule = null;
+                Interlocked.Exchange(ref _vlcLogLines, 0);
+                Interlocked.Exchange(ref _vlcLogSuppressed, 0);
                 _pendingSeekMs = -1;
                 _wantPaused = false;
                 _wantAudioTrack = null;
@@ -844,6 +923,7 @@ namespace Nuvio.Playback
             if (_pageId != null)
             {
                 Log.Write("Stop");
+                Log.Counters("vlc-exit epoch=" + Interlocked.Read(ref _playerEpoch));
             }
             BeginTransition();
             _pageId = null;
@@ -1057,6 +1137,7 @@ namespace Nuvio.Playback
                 _mediaPlayer = null;
                 _libVlc?.Dispose();
                 _libVlc = null;
+                Log.Counters("vlc-dispose epoch=" + Interlocked.Read(ref _playerEpoch));
             });
         }
 
@@ -1442,6 +1523,10 @@ namespace Nuvio.Playback
                 if (requestDetach)
                 {
                     _lastDetachEpoch = epoch;
+                    // The view is about to lose this player: it must not
+                    // be reused until a replacement publishes and
+                    // re-attaches (see _detachRequestedForLivePlayer).
+                    _detachRequestedForLivePlayer = true;
                 }
             }
             if (requestDetach)
@@ -1775,8 +1860,11 @@ namespace Nuvio.Playback
                 }
                 return false;
             }
+            Log.Counters("vlc-player-recreate-before epoch=" + Interlocked.Read(ref _playerEpoch));
             Subscribe(player);
             _mediaPlayer = player;
+            // The replacement publishes below and re-attaches the view.
+            _detachRequestedForLivePlayer = false;
             var oldEpoch = Interlocked.Read(ref _playerEpoch);
             Interlocked.Increment(ref _playerEpoch);
             var newEpoch = Interlocked.Read(ref _playerEpoch);
@@ -1791,6 +1879,7 @@ namespace Nuvio.Playback
                 stop = _lastAbandonedStop;
             }
             Log.Write("Recreated the VLC player after a stop that did not return (stop=" + stop + " oldEpoch=" + oldEpoch + " newEpoch=" + newEpoch + ")");
+            Log.Counters("vlc-player-recreate-after epoch=" + newEpoch);
             RunOnUi(() =>
             {
                 Version = version;
@@ -2084,14 +2173,12 @@ namespace Nuvio.Playback
                     _mediaPlayer.Time = _pendingSeekMs;
                 }
                 _pendingSeekMs = -1;
-                if (_spuDelayUs != 0)
-                {
-                    _mediaPlayer.SetSpuDelay(_spuDelayUs);
-                }
-                if (_audioDelayUs != 0)
-                {
-                    _mediaPlayer.SetAudioDelay(_audioDelayUs);
-                }
+                // Always apply both delays, zero included: libvlc resets
+                // them on a media change, and on a reused player the
+                // native value must match the field even when the field
+                // was reset to zero while nothing was playing.
+                _mediaPlayer.SetSpuDelay(_spuDelayUs);
+                _mediaPlayer.SetAudioDelay(_audioDelayUs);
                 ApplyVideoScale();
             }
             // Diagnostic only: log the values (and the timing, via the log

@@ -75,6 +75,14 @@ namespace Nuvio
         private void OnUnhandledException(object sender, Windows.UI.Xaml.UnhandledExceptionEventArgs e)
         {
             Log.Write("Unhandled exception: " + e.Message + Environment.NewLine + e.Exception);
+            // Get the exception (and everything queued before it) onto
+            // disk before recovery or the fatal-error screen: if the app
+            // dies next, the log tail is the only evidence. Flush is
+            // bounded (Log.FlushWaitMs) and the writer runs on its own
+            // thread, so this cannot hang the handler; the try/catch
+            // keeps a flush failure from masking the original error.
+            try { Log.Flush(); }
+            catch (Exception) { }
             e.Handled = true;
             var page = (Window.Current.Content as Frame)?.Content as MainPage;
             if (page == null || !page.TryRecoverFromVideoFailure(e.Exception))
